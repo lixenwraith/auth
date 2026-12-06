@@ -42,8 +42,8 @@ creating the file with the first note.
 - Reverting an existing API to "improve" it is not a fix. Leave working code alone.
 - Per-kind data lives in one table indexed by its kind; a new kind adds a row,
   never a switch or a parallel field.
-- The module imports the standard library, `golang.org/x/crypto` and
-  `golang-jwt/jwt/v5` alone; ask before adding a dependency.
+- The module imports the standard library and `golang.org/x/crypto` alone; ask
+  before adding a dependency.
 - The module is at v0: a change may break the API or a wire format, and takes the
   next minor version; never hold or narrow a fix for backward compatibility.
 

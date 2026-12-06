@@ -6,22 +6,23 @@ import (
 	"sync"
 )
 
+// MaxTokenLen bounds, in bytes, every token this package accepts.
+const MaxTokenLen = 16 * 1024
+
 // SimpleTokenValidator is a concurrent in-memory allowlist of opaque tokens.
-// Its zero value is ready to use. Tokens have no automatic expiration; use JWT
-// for signed expiry or RemoveToken for explicit revocation.
+// Its zero value is ready to use. Tokens have no automatic expiration;
+// RemoveToken revokes one.
 type SimpleTokenValidator struct {
 	tokens map[[32]byte]struct{} // keyed by SHA-256(token)
 	mu     sync.RWMutex
 }
 
-// NewSimpleTokenValidator creates token validator
 func NewSimpleTokenValidator() *SimpleTokenValidator {
 	return &SimpleTokenValidator{
 		tokens: make(map[[32]byte]struct{}),
 	}
 }
 
-// ValidateToken checks if token is valid
 func (v *SimpleTokenValidator) ValidateToken(token string) bool {
 	if token == "" || len(token) > MaxTokenLen {
 		return false
@@ -48,7 +49,6 @@ func (v *SimpleTokenValidator) AddToken(token string) {
 	v.tokens[h] = struct{}{}
 }
 
-// RemoveToken removes token from validator
 func (v *SimpleTokenValidator) RemoveToken(token string) {
 	if token == "" || len(token) > MaxTokenLen {
 		return
