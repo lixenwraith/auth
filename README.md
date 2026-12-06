@@ -1,7 +1,7 @@
 # auth
 
-Small, independent authentication components for Go 1.26+: Argon2id password
-hashing, Argon2-SCRAM, HS256/RS256 JWTs, and opaque token validation.
+Small, independent authentication components for Go 1.27+: Argon2id password
+hashing, Argon2-SCRAM, and opaque token validation.
 
 ## Argon2-SCRAM
 
@@ -88,7 +88,7 @@ registration, logging, and rate limits must not disclose account existence.
 
 `AddCredential` validates and copies its input; check the returned error.
 Replacement and `RemoveCredential(username)` invalidate pending handshakes for
-that user. They do not revoke already issued JWTs or application sessions.
+that user. They do not revoke tokens or application sessions already issued.
 `Abandon(fullNonce)` frees one handshake whose client went away after the
 challenge, so a dropped connection does not hold its slot for the handshake
 timeout; call it instead of running the proof step with an empty proof. `Stop`
@@ -119,59 +119,6 @@ salted password from which both SCRAM keys can be derived.
 without running the KDF. A syntactically valid record may still exceed execution
 limits. PHC and SCRAM base64 fields must be canonical, with no CR/LF.
 
-## JWTs
-
-Create one manager per key and service policy, then reuse it concurrently:
-
-```go
-manager, err := auth.NewJWT(secret, // at least 32 cryptographically random bytes
-    auth.WithIssuer("lixen-auth"),
-    auth.WithAudience([]string{"vif"}),
-    auth.WithTokenLifetime(15*time.Minute),
-    auth.WithLeeway(0))
-if err != nil {
-    return err
-}
-token, err := manager.GenerateToken(userID, map[string]any{"session_id": sessionID})
-if err != nil {
-    return err
-}
-subject, claims, err := manager.ValidateToken(token)
-// Check err, then authorize subject and the application claims for this action.
-```
-
-Generation uses `sub`, `exp`, `iat`, `nbf`, and configured `iss`/`aud`. Application
-claims remain nested under `extra` and cannot overwrite registered claims.
-Validation requires expiration and a nonempty subject, validates `nbf` and `iat`
-when present, pins the signing algorithm, and enforces configured issuer and
-**any matching audience**. No identity/claims are returned on failure.
-Use `errors.Is` with package errors. `ErrTokenMissingClaim` covers missing or
-mismatched issuer/audience; `ErrTokenNotYetValid` also covers future `iat`.
-
-For logwisp and vif, use distinct audiences and verify them at each
-service; use separate keys where trust differs. With HS256, every verifier can
-mint tokens. For separate signing and verification trust, use
-`NewJWTRSA(privateKey)` and `NewJWTVerifier(publicKey)` with the same claim policy.
-RSA keys must be valid and at least 2048 bits. PEM constructors accept PKCS#1 or
-PKCS#8 private keys and PKCS#1 or PKIX public keys. Constructors copy keys and
-audiences; create a new manager for rotation and synchronize its replacement in
-the application. Options are for construction only.
-
-The default lifetime is 24 hours and the existing clock leeway is **5 minutes**,
-including after expiration. Explicitly set `WithLeeway(0)` or a small justified
-skew for new services. Expiry does not revoke an otherwise valid JWT on logout:
-check a persisted session or a revocation policy when immediate revocation is
-required. Do not place passwords, credential keys, or secrets in JWT claims;
-JWT payloads are readable by the holder.
-
-The unscoped one-off helpers `GenerateHS256Token` and `ValidateHS256Token` were
-removed in v0.5.0; their only consumer (chess) now uses a scoped manager. Migrate
-by constructing one `NewJWT` manager with an explicit issuer, audience, lifetime,
-and leeway, then calling `GenerateToken`/`ValidateToken`. Application claims keep
-the same nested `extra` JSON shape. Tokens minted by the removed helpers carry no
-issuer/audience and are rejected by a scoped manager, so rotate sessions (users
-sign in again) when switching.
-
 ## Opaque tokens and HTTP
 
 `ParseBearerToken(header)` parses the case-insensitive Bearer scheme and RFC
@@ -181,24 +128,22 @@ and oversized input. It only extracts a token; always validate it afterward.
 `SimpleTokenValidator` is a concurrent, in-memory allowlist keyed by SHA256(token).
 Its zero value works. Generate high-entropy opaque tokens with `crypto/rand.Text`,
 then use `AddToken`, `ValidateToken`, and `RemoveToken`. Empty and oversized tokens
-are never accepted. There is no TTL or persistence; use JWTs or application
-session storage when needed. `AddToken` ignores invalid lengths for API stability.
+are never accepted. There is no TTL or persistence; use application session
+storage when needed. `AddToken` ignores invalid lengths for API stability.
 
 ## Resource limits
 
-| Input/resource | Limit |
-| --- | --- |
-| Password | 1024 bytes at every KDF entry |
-| SCRAM username | 1–256 UTF-8 bytes; no control characters, comma, or equals |
-| Client nonce / combined nonce | 256 / 512 printable ASCII bytes; no comma |
-| SCRAM channel binding | 1–64 bytes |
-| SCRAM salt / key / proof | 16–64 / 32 / 32 decoded bytes |
-| PHC record / salt / digest | 256 encoded / 8–64 / 16–64 decoded bytes |
-| Argon2 execution | memory ≤256 MiB, iterations ≤16, lanes ≤16, memory ≥8×lanes KiB |
-| SCRAM client minimum | 64 MiB and 3 iterations by default; trusted local policy can override |
-| Argon2 combined work | memory×iterations ≤786432 KiB-passes (4×default) |
-| Pending server handshakes | 4096, with a 30-second timeout; a full table drops its oldest |
-| JWT / opaque token | 16 KiB |
+- Password: 1024 bytes at every KDF entry
+- SCRAM username: 1–256 UTF-8 bytes; no control characters, comma, or equals
+- Client nonce / combined nonce: 256 / 512 printable ASCII bytes; no comma
+- SCRAM channel binding: 1–64 bytes
+- SCRAM salt / key / proof: 16–64 / 32 / 32 decoded bytes
+- PHC record / salt / digest: 256 encoded / 8–64 / 16–64 decoded bytes
+- Argon2 execution: memory ≤256 MiB, iterations ≤16, lanes ≤16, memory ≥8×lanes KiB
+- SCRAM client minimum: 64 MiB and 3 iterations by default; trusted local policy can override
+- Argon2 combined work: memory×iterations ≤786432 KiB-passes (4×default)
+- Pending server handshakes: 4096, with a 30-second timeout; a full table drops its oldest
+- Opaque or Bearer token: 16 KiB
 
 These are per-operation ceilings, not aggregate memory/CPU quotas. Set transport
 body/frame limits **before decoding**, use connection/request deadlines, rate
@@ -215,7 +160,7 @@ go test -race -count=1 ./...
 go test -run '^$' -bench . -benchmem
 
 # Run each target separately; keep worker count bounded for KDF fuzzing.
-for target in FuzzParsePHC FuzzVerifyPassword FuzzImportCredential FuzzValidateToken FuzzParseBearerToken FuzzScramServerMessages FuzzScramClientMessages; do
+for target in FuzzParsePHC FuzzVerifyPassword FuzzImportCredential FuzzParseBearerToken FuzzScramServerMessages FuzzScramClientMessages; do
     GOMAXPROCS=2 go test -run '^$' -fuzz "^${target}$" -fuzztime=60s -parallel=2
 done
 ```

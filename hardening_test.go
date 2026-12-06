@@ -2,18 +2,13 @@ package auth
 
 import (
 	"bytes"
-	"crypto/rsa"
-	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"math"
-	"math/big"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 func TestArgonExecutionBounds(t *testing.T) {
@@ -186,78 +181,6 @@ func TestScramConcurrentProofConsumedOnce(t *testing.T) {
 	wg.Wait()
 	eq(t, successes.Load(), int32(1), "only one proof may succeed")
 	eq(t, handshakeCount(s), 0, "consumed proof")
-}
-
-func TestJWTConfigurationOwnership(t *testing.T) {
-	secret := bytes.Clone(testSecret)
-	audience := []string{"vif"}
-	j, err := NewJWT(secret, WithIssuer("issuer"), WithAudience(audience))
-	noErr(t, err, "new")
-	clear(secret)
-	audience[0] = "logwisp"
-	token, err := j.GenerateToken("u", nil)
-	noErr(t, err, "sign")
-	check, err := NewJWT(testSecret, WithIssuer("issuer"), WithAudience([]string{"vif"}))
-	noErr(t, err, "check")
-	_, _, err = check.ValidateToken(token)
-	noErr(t, err, "owned config")
-	_, _, err = j.ValidateToken(token)
-	noErr(t, err, "cached parser")
-	other, err := NewJWT(testSecret, WithIssuer("issuer"), WithAudience([]string{"logwisp"}))
-	noErr(t, err, "other service")
-	_, _, err = other.ValidateToken(token)
-	errIs(t, err, ErrTokenMissingClaim, "cross-service token")
-}
-
-func TestJWTBoundedCanonicalEncoding(t *testing.T) {
-	j, err := NewJWT(testSecret)
-	noErr(t, err, "new")
-	token, err := j.GenerateToken("u", nil)
-	noErr(t, err, "sign")
-	// A 32-byte signature has two unused bits in its last base64url character.
-	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-	last := strings.IndexByte(alphabet, token[len(token)-1])
-	malleated := token[:len(token)-1] + string(alphabet[last+1])
-	for _, bad := range []string{token + "\n", malleated, strings.Repeat("x", MaxTokenLen+1)} {
-		_, _, err = j.ValidateToken(bad)
-		hasErr(t, err, "malformed/oversized token")
-	}
-	header := defaultHeader()
-	header["crit"] = []string{"custom"}
-	critical := signHS256(t, testSecret, header, map[string]any{"sub": "u", "exp": time.Now().Add(time.Hour).Unix()})
-	_, _, err = j.ValidateToken(critical)
-	hasErr(t, err, "unsupported critical extension")
-	_, err = j.GenerateToken("u", map[string]any{"huge": strings.Repeat("x", MaxTokenLen)})
-	errIs(t, err, ErrTokenTooLong, "oversized generated JWT")
-}
-
-func TestRSAValidationAndOwnership(t *testing.T) {
-	for _, key := range []*rsa.PublicKey{{}, {N: big.NewInt(3), E: 65537}, {N: testRSAKey().N, E: 2}} {
-		_, err := NewJWTVerifier(key)
-		hasErr(t, err, "invalid/weak public key")
-	}
-	for _, key := range []*rsa.PrivateKey{{}, {PublicKey: testRSAKey().PublicKey}, {PublicKey: testRSAKey().PublicKey, D: big.NewInt(1), Primes: []*big.Int{nil, nil}}} {
-		_, err := NewJWTRSA(key)
-		hasErr(t, err, "invalid private key")
-	}
-	key, err := x509.ParsePKCS1PrivateKey(x509.MarshalPKCS1PrivateKey(testRSAKey()))
-	noErr(t, err, "copy")
-	signer, err := NewJWTRSA(key)
-	noErr(t, err, "signer")
-	verifier, err := NewJWTVerifier(&key.PublicKey)
-	noErr(t, err, "verifier")
-	key.N.SetInt64(3)
-	key.D.SetInt64(0)
-	key.Primes[0].SetInt64(0)
-	token, err := signer.GenerateToken("u", nil)
-	noErr(t, err, "sign with copied key")
-	_, _, err = verifier.ValidateToken(token)
-	noErr(t, err, "verify with copied key")
-	pkcs1 := pem.EncodeToMemory(&pem.Block{Type: "RSA PUBLIC KEY", Bytes: x509.MarshalPKCS1PublicKey(&testRSAKey().PublicKey)})
-	fromPEM, err := NewJWTVerifierFromPEM(pkcs1)
-	noErr(t, err, "PKCS1 public PEM")
-	_, _, err = fromPEM.ValidateToken(token)
-	noErr(t, err, "PEM verifier")
 }
 
 func TestSimpleTokenZeroValueAndBounds(t *testing.T) {

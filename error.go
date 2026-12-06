@@ -9,33 +9,6 @@ var (
 	ErrPasswordTooLong    = errors.New("password must be at most 1024 bytes")
 )
 
-// JWT-specific errors
-var (
-	ErrTokenMalformed        = errors.New("token: malformed structure")
-	ErrTokenExpired          = errors.New("token: expired")
-	ErrTokenNotYetValid      = errors.New("token: not yet valid")
-	ErrTokenInvalidSignature = errors.New("token: invalid signature")
-	ErrTokenMissingClaim     = errors.New("token: missing required claim")
-	ErrTokenEmptyUserID      = errors.New("token: empty user ID")
-	ErrTokenNoPrivateKey     = errors.New("token: private key required for signing")
-	ErrTokenNoPublicKey      = errors.New("token: public key required for verification")
-	ErrTokenTooLong          = errors.New("token: exceeds size limit")
-)
-
-// JWT secret errors
-var (
-	ErrSecretTooShort = errors.New("JWT secret must be at least 32 bytes")
-)
-
-// RSA key parsing errors
-var (
-	ErrRSAInvalidPEM        = errors.New("rsa: failed to parse PEM block")
-	ErrRSAInvalidPrivateKey = errors.New("rsa: invalid private key format")
-	ErrRSAInvalidPublicKey  = errors.New("rsa: invalid public key format")
-	ErrRSANotPublicKey      = errors.New("rsa: not an RSA public key")
-	ErrRSAWeakKey           = errors.New("rsa: key must be at least 2048 bits")
-)
-
 // PHC format errors
 var (
 	ErrPHCInvalidFormat   = errors.New("phc: invalid format")
@@ -85,6 +58,7 @@ var (
 
 // HTTP auth parsing errors
 var (
+	ErrTokenTooLong            = errors.New("token: exceeds size limit")
 	ErrAuthInvalidBearerFormat = errors.New("auth: invalid Bearer auth format")
 	ErrAuthEmptyBearerToken    = errors.New("auth: empty Bearer token")
 )
