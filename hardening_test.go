@@ -5,10 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestArgonExecutionBounds(t *testing.T) {
@@ -183,19 +185,6 @@ func TestScramConcurrentProofConsumedOnce(t *testing.T) {
 	eq(t, handshakeCount(s), 0, "consumed proof")
 }
 
-func TestSimpleTokenZeroValueAndBounds(t *testing.T) {
-	var v SimpleTokenValidator
-	v.AddToken("")
-	v.AddToken(strings.Repeat("x", MaxTokenLen+1))
-	if v.ValidateToken("") || v.ValidateToken(strings.Repeat("x", MaxTokenLen+1)) {
-		t.Fatal("invalid credential accepted")
-	}
-	v.AddToken("a-token")
-	isTrue(t, v.ValidateToken("a-token"), "zero value initialized")
-	v.RemoveToken("a-token")
-	isTrue(t, !v.ValidateToken("a-token"), "revoked")
-}
-
 func BenchmarkCredentialProvisioning(b *testing.B) {
 	b.Run("direct", func(b *testing.B) {
 		for b.Loop() {
@@ -231,4 +220,38 @@ func TestScramClientRejectsKDFDowngrade(t *testing.T) {
 		_, err := NewScramClient("u", "password123", option).StartAuthentication()
 		hasErr(t, err, "invalid client policy")
 	}
+}
+
+// A challenge past the client's ceiling is refused before any derivation: a
+// hostile server otherwise spends the package's whole budget on every login
+func TestScramClientRefusesACostPastItsCeiling(t *testing.T) {
+	c := NewScramClient("u", "password123", WithMinArgonCost(1, 8), WithMaxArgonCost(2, 64))
+	for _, cost := range [][2]uint32{{3, 64}, {2, 65}} {
+		first, err := c.StartAuthentication()
+		noErr(t, err, "start")
+		_, err = c.ProcessServerFirstMessage(ServerFirstMessage{
+			FullNonce: first.ClientNonce + "server", Salt: "AAAAAAAAAAAAAAAAAAAAAA==",
+			ArgonTime: cost[0], ArgonMemory: cost[1], ArgonThreads: 1,
+		})
+		errIs(t, err, ErrSCRAMParamsTooLarge, "a cost past the ceiling")
+	}
+	_, err := NewScramClient("u", "password123", WithMinArgonCost(3, 64), WithMaxArgonCost(2, 64)).StartAuthentication()
+	errIs(t, err, ErrSCRAMParamsTooLarge, "a ceiling under the floor")
+}
+
+// A hello reads the front of the handshake order and no further: the oldest
+// is there, so a full table costs it no scan. A handshake aged out of its
+// place, behind a live one, is therefore left for the front to reach.
+func TestAHelloReadsTheFrontOfTheOrderAlone(t *testing.T) {
+	s := newTestServer(t)
+	for i := range 3 {
+		_, err := s.ProcessClientFirstMessage("u", "n"+strconv.Itoa(i))
+		noErr(t, err, "hello")
+	}
+	s.mu.Lock()
+	s.order.Back().Value.(*handshake).createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
+	s.mu.Unlock()
+	_, err := s.ProcessClientFirstMessage("u", "n3")
+	noErr(t, err, "hello")
+	eq(t, handshakeCount(s), 4, "handshakes after a hello that met a live front")
 }

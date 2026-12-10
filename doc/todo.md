@@ -1,0 +1,21 @@
+# To Do
+
+Planned work, in order. Each item names what to build, how it fits the seams
+in place, and how to verify it. Finished items leave this list for the
+[design](design-v0.7.0.md), which holds the API and the reasons of both.
+
+1. **`limit`, the per-client limiter** (v0.8.0). logwisp's `netacl.Table`
+   moved here as `auth/limit`: a burst refilled at a rate, slots held while an
+   attempt is unfinished, a table that fails closed, a /48 held to a sixteenth
+   of it; with it `Wait`, a key for a name (`Name`) beside one for an address
+   (`Addr`), and a table size. Verify with logwisp's three limiter tests moved
+   with the code, a test for each addition, and every guard's removal failing
+   a test; then logwisp's `netacl` and identity's `budget.go` take it under
+   their own suites.
+2. **`login`, the server's side of the exchange** (v0.9.0). `auth/login`:
+   `Server.Begin` and `Finish` over a `ScramServer` and a `limit.Table`, an
+   attempt a hello, a slot held until the proof, a stray proof charged as a
+   hello is, one refusal for every failed proof, the refund left to the
+   caller. It imports no `net/http`. Verify with tests of its own for each of
+   those rules, then with logwisp's `begin` and `finish` and identity's
+   `login` calling it under their own suites.
