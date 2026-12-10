@@ -325,7 +325,7 @@ func TestScramTimeouts(t *testing.T) {
 	final := startHandshake(t, s, user, pw)
 
 	s.mu.Lock()
-	s.handshakes[final.FullNonce].CreatedAt = time.Now().Add(-2 * ScramHandshakeTimeout)
+	s.handshakes[final.FullNonce].createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
 	s.mu.Unlock()
 
 	_, err := s.ProcessClientFinalMessage(final.FullNonce, final.ClientProof)
@@ -363,13 +363,10 @@ func TestScramCleanup(t *testing.T) {
 	eq(t, handshakeCount(s), 5, "registered handshakes")
 
 	s.mu.Lock()
-	aged := 0
-	for _, state := range s.handshakes {
-		if aged == 3 {
-			break
-		}
-		state.CreatedAt = time.Now().Add(-2 * ScramHandshakeTimeout)
-		aged++
+	e := s.order.Front()
+	for range 3 { // the oldest three: the order is by age
+		e.Value.(*handshake).createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
+		e = e.Next()
 	}
 	s.mu.Unlock()
 
@@ -379,7 +376,7 @@ func TestScramCleanup(t *testing.T) {
 	// a handshake under verification survives the sweep regardless of age
 	s.mu.Lock()
 	for _, state := range s.handshakes {
-		state.CreatedAt = time.Now().Add(-2 * ScramHandshakeTimeout)
+		state.createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
 		state.verifying.Store(1)
 	}
 	s.mu.Unlock()
@@ -401,10 +398,6 @@ func TestScramFullTableDropsItsOldestHandshake(t *testing.T) {
 			first = msg.FullNonce
 		}
 	}
-	s.mu.Lock()
-	s.handshakes[first].CreatedAt = time.Now().Add(-time.Second) // oldest despite clock ties
-	s.mu.Unlock()
-
 	_, err := s.ProcessClientFirstMessage(user, "overflow")
 	noErr(t, err, "known user at capacity")
 	eq(t, handshakeCount(s), ScramMaxHandshakes, "one in, one out")
@@ -423,7 +416,7 @@ func TestScramFullTableDropsItsOldestHandshake(t *testing.T) {
 
 	s.mu.Lock()
 	for _, state := range s.handshakes {
-		state.CreatedAt = time.Now().Add(-2 * ScramHandshakeTimeout)
+		state.createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
 		state.verifying.Store(0)
 	}
 	s.mu.Unlock()
