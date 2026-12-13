@@ -1,0 +1,28 @@
+# Agent notes
+
+What earlier agents learned that neither the rules nor the documents state.
+
+- `Cost.check` is the one judge of an Argon2 cost. `Cost.Validate` and
+  `checkScramCost` hand it their two sentinels each: a new entry point calls
+  one of the two and compares nothing itself.
+- The `DefaultArgon*` constants are wire values, not tunables. vif and logwisp
+  derive, bound and store credentials by them; `DefaultArgonSaltLen` is also
+  the least SCRAM salt, `DefaultArgonKeyLen` the key both sides derive, and
+  `MaxVerifyArgonWork` four times the default product. Moving one breaks
+  credentials already deployed.
+- logwisp and vif match sentinels with `errors.Is`, and their tests match
+  error text by substring. A text may grow by a `: detail`; what it starts
+  with stays. logwisp's suite reads `unknown key "<name>"` in the refusal of a
+  stray credential key.
+- vif passes a nil key in `signed.Verifier.Keys` for a term it does not hold,
+  and builds a keyless `Verifier` for `NewSpent` alone. So `Open` passes over a
+  key of another size and `NewSpent` checks nothing: `Validate` is the one
+  place either is reported.
+- A server option sets `serverLimits`, read before a server exists, never the
+  server: a refused one builds and starts nothing.
+  The server `NewScramServer` returns for it has no maps, no list and no
+  goroutine: a new `ScramServer` method reads `refused` under the lock before
+  it touches any of them.
+- A guard's removal is tried on a copy of the module, never in the checkout.
+  One whose removal passes the suite is an untested guard, or a redundant one
+  to delete.

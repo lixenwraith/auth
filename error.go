@@ -39,6 +39,7 @@ var (
 	ErrSCRAMDecoyKey          = errors.New("scram: decoy key must be at least 32 bytes")
 	ErrSCRAMCredentialProfile = errors.New("scram: credentials must share Argon2 parameters and salt length")
 	ErrSCRAMChannelBinding    = errors.New("scram: channel binding must be 1-64 bytes")
+	ErrSCRAMServerOption      = errors.New("scram: server option out of range")
 )
 
 // Credential import/export errors
@@ -54,6 +55,8 @@ var (
 	ErrCredMissingServerKey = errors.New("credential: missing server_key")
 	ErrCredInvalidServerKey = errors.New("credential: invalid server_key encoding")
 	ErrCredInvalidType      = errors.New("credential: invalid type for field")
+	ErrCredOutOfRange       = errors.New("credential: number out of range for field")
+	ErrCredUnknownKey       = errors.New("credential: unknown key")
 )
 
 // HTTP auth parsing errors

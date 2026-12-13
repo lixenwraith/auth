@@ -14,11 +14,13 @@ import (
 // Default Argon2id parameters
 const (
 	DefaultArgonTime    = 3         // iterations
-	DefaultArgonMemory  = 64 * 1024 // 64 MB
+	DefaultArgonMemory  = 64 * 1024 // KiB
 	DefaultArgonThreads = 4
 	DefaultArgonSaltLen = 16
 	DefaultArgonKeyLen  = 32
-	MaxPasswordLen      = 1024
+	// a new password's length in bytes; verification takes shorter ones
+	MinPasswordLen = 8
+	MaxPasswordLen = 1024
 	// upper bounds for untrusted PHC input
 	MaxArgonSaltLen = 64
 	MaxArgonKeyLen  = 64
@@ -38,84 +40,131 @@ const (
 	MaxVerifyArgonWork = 4 * DefaultArgonMemory * DefaultArgonTime
 )
 
-// argonParams holds configurable Argon2id parameters
+// Cost is an Argon2id cost as a settings file carries it: passes, memory in
+// KiB and lanes
+type Cost struct {
+	Time    uint32 `toml:"time" json:"time"`
+	Memory  uint32 `toml:"memory" json:"memory"`
+	Threads uint8  `toml:"threads" json:"threads"`
+}
+
+// DefaultCost is what HashPassword and NewCredential spend without options
+func DefaultCost() Cost {
+	return Cost{Time: DefaultArgonTime, Memory: DefaultArgonMemory, Threads: DefaultArgonThreads}
+}
+
+// Validate reports a cost no entry point runs, naming the field and its limit:
+// a malformed one under ErrArgonInvalidParams, one past the execution budget
+// under ErrPHCCostTooHigh. It holds a cost to no floor: AtLeast does.
+func (c Cost) Validate() error {
+	return c.check(ErrArgonInvalidParams, ErrPHCCostTooHigh)
+}
+
+// check is the one judge of a cost, so the PHC and the SCRAM entries refuse
+// the same ones in the same words, each under its own two sentinels
+func (c Cost) check(malformed, over error) error {
+	switch {
+	case c.Time == 0:
+		return fmt.Errorf("%w: time must be at least 1", malformed)
+	case c.Threads == 0:
+		return fmt.Errorf("%w: threads must be at least 1", malformed)
+	case c.Memory < 8*uint32(c.Threads):
+		return fmt.Errorf("%w: memory must be at least 8 KiB a thread, %d KiB", malformed, 8*uint32(c.Threads))
+	case c.Memory > MaxVerifyArgonMemory:
+		return fmt.Errorf("%w: memory %d KiB exceeds %d", over, c.Memory, MaxVerifyArgonMemory)
+	case c.Time > MaxVerifyArgonTime:
+		return fmt.Errorf("%w: time %d exceeds %d", over, c.Time, MaxVerifyArgonTime)
+	case c.Threads > MaxVerifyArgonThreads:
+		return fmt.Errorf("%w: threads %d exceeds %d", over, c.Threads, MaxVerifyArgonThreads)
+	case uint64(c.Memory)*uint64(c.Time) > MaxVerifyArgonWork:
+		return fmt.Errorf("%w: memory*time exceeds %d KiB-passes", over, MaxVerifyArgonWork)
+	}
+	return nil
+}
+
+// AtLeast reports a cost no cheaper than floor in time and memory, what a
+// loader holds a stored cost to. Lanes change no work and are not compared.
+func (c Cost) AtLeast(floor Cost) bool {
+	return c.Time >= floor.Time && c.Memory >= floor.Memory
+}
+
+// argonParams is what the options set
 type argonParams struct {
-	time    uint32
-	memory  uint32
-	threads uint8
+	Cost
 	keyLen  uint32
 	saltLen uint32
 }
 
-// Option configures Argon2id hashing parameters
+// Option sets the cost HashPassword or NewCredential spends
 type Option func(*argonParams)
 
-// WithTime sets Argon2 iterations
+// WithTime sets the passes; zero keeps the default, as for WithMemory and WithThreads
 func WithTime(t uint32) Option {
 	return func(p *argonParams) {
 		if t > 0 {
-			p.time = t
+			p.Time = t
 		}
 	}
 }
 
-// WithMemory sets Argon2 memory in KiB
+// WithMemory sets the memory, in KiB
 func WithMemory(m uint32) Option {
 	return func(p *argonParams) {
 		if m > 0 {
-			p.memory = m
+			p.Memory = m
 		}
 	}
 }
 
-// WithThreads sets Argon2 parallelism
 func WithThreads(t uint8) Option {
 	return func(p *argonParams) {
 		if t > 0 {
-			p.threads = t
+			p.Threads = t
 		}
 	}
 }
 
-// HashPassword creates Argon2id PHC-format hash (standalone)
+// WithCost sets all three as a settings file gave them: a zero field is
+// refused, where a key the file lost would otherwise pass for the default
+func WithCost(c Cost) Option {
+	return func(p *argonParams) {
+		p.Cost = c
+	}
+}
+
+// HashPassword is the Argon2id PHC record of a new password
 func HashPassword(password string, opts ...Option) (string, error) {
-	if len(password) < 8 {
+	if len(password) < MinPasswordLen {
 		return "", ErrWeakPassword
 	}
 	if len(password) > MaxPasswordLen {
 		return "", ErrPasswordTooLong
 	}
 
-	params := &argonParams{
-		time:    DefaultArgonTime,
-		memory:  DefaultArgonMemory,
-		threads: DefaultArgonThreads,
-		keyLen:  DefaultArgonKeyLen,
-		saltLen: DefaultArgonSaltLen,
-	}
-
+	params := &argonParams{Cost: DefaultCost(), keyLen: DefaultArgonKeyLen, saltLen: DefaultArgonSaltLen}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(params)
 		}
 	}
-	if err := checkArgonCost(params.memory, params.time, params.threads); err != nil {
+	if err := params.Cost.Validate(); err != nil {
 		return "", err
 	}
 
 	salt := make([]byte, params.saltLen)
-	rand.Read(salt) // cryptographically secure random bytes
+	rand.Read(salt)
 
-	hash := argon2.IDKey([]byte(password), salt, params.time, params.memory, params.threads, params.keyLen)
+	hash := argon2.IDKey([]byte(password), salt, params.Time, params.Memory, params.Threads, params.keyLen)
 	defer clear(hash)
 
 	saltB64 := base64.RawStdEncoding.EncodeToString(salt)
 	hashB64 := base64.RawStdEncoding.EncodeToString(hash)
 	return fmt.Sprintf("$argon2id$v=%d$m=%d,t=%d,p=%d$%s$%s",
-		argon2.Version, params.memory, params.time, params.threads, saltB64, hashB64), nil
+		argon2.Version, params.Memory, params.Time, params.Threads, saltB64, hashB64), nil
 }
 
-// VerifyPassword checks password against PHC-format hash (standalone)
+// VerifyPassword checks a password against a PHC record. It sets no minimum
+// length, so a record made before MinPasswordLen still verifies.
 func VerifyPassword(password, phcHash string) error {
 	r, err := verifyPHC(password, phcHash)
 	if r != nil {
@@ -124,9 +173,10 @@ func VerifyPassword(password, phcHash string) error {
 	return err
 }
 
-// MigrateFromPHC converts PHC hash to SCRAM credential
+// MigrateFromPHC verifies the password and makes the SCRAM credential of the
+// record's own salt and cost, reusing its digest where that is 32 bytes
 func MigrateFromPHC(username, password, phcHash string) (*Credential, error) {
-	if err := validateUsername(username); err != nil {
+	if err := ValidateUsername(username); err != nil {
 		return nil, err
 	}
 	r, err := verifyPHC(password, phcHash)
@@ -171,6 +221,16 @@ func ValidatePHCHashFormat(phcHash string) error {
 	return err
 }
 
+// PHCCost reads a record's cost without running it: Validate then says
+// whether VerifyPassword would run it here, AtLeast whether it wants a rehash
+func PHCCost(phcHash string) (Cost, error) {
+	r, err := parsePHC(phcHash)
+	if err != nil {
+		return Cost{}, err
+	}
+	return r.cost(), nil
+}
+
 // parsed + verified PHC material, reused to avoid a second KDF pass
 type phcResult struct {
 	derived      []byte
@@ -179,6 +239,10 @@ type phcResult struct {
 	time         uint32
 	memory       uint32
 	threads      uint8
+}
+
+func (r *phcResult) cost() Cost {
+	return Cost{Time: r.time, Memory: r.memory, Threads: r.threads}
 }
 
 // parsePHC validates the record without executing the KDF.
@@ -195,7 +259,8 @@ func parsePHC(phcHash string) (*phcResult, error) {
 		return nil, fmt.Errorf("%w: hash must start with $", ErrPHCInvalidFormat)
 	}
 	if parts[1] != "argon2id" {
-		return nil, fmt.Errorf("%w: unsupported algorithm %q, expected argon2id", ErrPHCInvalidFormat, parts[1])
+		// the field is not repeated: it is whatever was put where a hash belongs
+		return nil, fmt.Errorf("%w: unsupported algorithm, expected argon2id", ErrPHCInvalidFormat)
 	}
 
 	var version int
@@ -259,7 +324,7 @@ func verifyPHC(password, phcHash string) (*phcResult, error) {
 	}
 
 	// Bound the KDF before it runs; the record is untrusted input
-	if err := checkArgonCost(r.memory, r.time, r.threads); err != nil {
+	if err := r.cost().Validate(); err != nil {
 		return nil, err
 	}
 
@@ -269,20 +334,4 @@ func verifyPHC(password, phcHash string) (*phcResult, error) {
 		return nil, ErrInvalidCredentials
 	}
 	return r, nil
-}
-
-func checkArgonCost(memory, time uint32, threads uint8) error {
-	switch {
-	case time == 0 || threads == 0 || memory < 8*uint32(threads):
-		return ErrArgonInvalidParams
-	case memory > MaxVerifyArgonMemory:
-		return fmt.Errorf("%w: memory %d KiB exceeds %d", ErrPHCCostTooHigh, memory, MaxVerifyArgonMemory)
-	case time > MaxVerifyArgonTime:
-		return fmt.Errorf("%w: time %d exceeds %d", ErrPHCCostTooHigh, time, MaxVerifyArgonTime)
-	case threads > MaxVerifyArgonThreads:
-		return fmt.Errorf("%w: threads %d exceeds %d", ErrPHCCostTooHigh, threads, MaxVerifyArgonThreads)
-	case uint64(memory)*uint64(time) > MaxVerifyArgonWork:
-		return fmt.Errorf("%w: memory*time exceeds %d KiB-passes", ErrPHCCostTooHigh, MaxVerifyArgonWork)
-	}
-	return nil
 }

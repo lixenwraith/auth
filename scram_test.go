@@ -6,7 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"math"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -425,6 +426,94 @@ func TestScramFullTableDropsItsOldestHandshake(t *testing.T) {
 	eq(t, handshakeCount(s), 1, "all expired slots reclaimed")
 }
 
+// A server's table and timeout are its own where options give them: the table
+// drops its oldest at the limit set, and a handshake lives as long as the
+// timeout set, by a hello's sweep and by the proof alike
+func TestScramServerOptionsReplaceThePackageLimits(t *testing.T) {
+	const user, pw = "u", "SecurePassword123"
+	cred := testCredential(t, user, pw)
+	serve := func(opt ScramServerOption) *ScramServer {
+		s := NewScramServer(nil, opt)
+		t.Cleanup(s.Stop)
+		noErr(t, s.AddCredential(cred), "AddCredential")
+		return s
+	}
+	pending := func(s *ScramServer, age time.Duration) ClientFinalRequest {
+		final := startHandshake(t, s, user, pw)
+		s.mu.Lock()
+		s.handshakes[final.FullNonce].createdAt = time.Now().Add(-age)
+		s.mu.Unlock()
+		return final
+	}
+
+	two := serve(WithHandshakeLimit(2))
+	oldest, err := two.ProcessClientFirstMessage(user, "n0")
+	noErr(t, err, "hello")
+	for _, nonce := range []string{"n1", "n2"} {
+		_, err = two.ProcessClientFirstMessage(user, nonce)
+		noErr(t, err, "hello")
+	}
+	eq(t, handshakeCount(two), 2, "a table of two")
+	_, err = two.ProcessClientFinalMessage(oldest.FullNonce, "proof")
+	errIs(t, err, ErrSCRAMInvalidNonce, "the oldest dropped at the limit")
+
+	// 45 s is past the package's timeout and inside a minute
+	long := serve(WithHandshakeTimeout(time.Minute))
+	final := pending(long, 45*time.Second)
+	_, err = long.ProcessClientFirstMessage(user, "later")
+	noErr(t, err, "hello")
+	eq(t, handshakeCount(long), 2, "a hello's sweep under a longer timeout")
+	_, err = long.ProcessClientFinalMessage(final.FullNonce, final.ClientProof)
+	noErr(t, err, "a proof under a longer timeout")
+
+	// 15 s is inside the package's timeout and past ten seconds
+	short := serve(WithHandshakeTimeout(10 * time.Second))
+	final = pending(short, 15*time.Second)
+	_, err = short.ProcessClientFinalMessage(final.FullNonce, final.ClientProof)
+	errIs(t, err, ErrSCRAMTimeout, "a proof under a shorter timeout")
+	pending(short, 15*time.Second)
+	_, err = short.ProcessClientFirstMessage(user, "later")
+	noErr(t, err, "hello")
+	eq(t, handshakeCount(short), 1, "a hello's sweep under a shorter timeout")
+}
+
+// An option outside its range makes no server: NewScramServerWithDecoyKey
+// says so, and the server NewScramServer returns says so at every step and
+// has nothing to stop, no goroutine having started for either
+func TestScramServerRefusesAnOptionOutOfItsRange(t *testing.T) {
+	cred := testCredential(t, "u", "SecurePassword123")
+	key := make([]byte, MinDecoyKeyLen)
+	before := runtime.NumGoroutine()
+	for name, opt := range map[string]ScramServerOption{
+		"no handshakes":       WithHandshakeLimit(0),
+		"too many handshakes": WithHandshakeLimit(maxHandshakeLimit + 1),
+		"no timeout":          WithHandshakeTimeout(0),
+		"a negative timeout":  WithHandshakeTimeout(-time.Second),
+		"too long a timeout":  WithHandshakeTimeout(maxHandshakeTimeout + 1),
+	} {
+		s, err := NewScramServerWithDecoyKey(key, opt)
+		errIs(t, err, ErrSCRAMServerOption, name)
+		if s != nil {
+			t.Fatalf("%s: a server was made", name)
+		}
+		s = NewScramServer(opt)
+		errIs(t, s.AddCredential(cred), ErrSCRAMServerOption, name+": a credential")
+		_, err = s.ProcessClientFirstMessage("u", "n")
+		errIs(t, err, ErrSCRAMServerOption, name+": a hello")
+		_, err = s.ProcessClientFinalMessage("n", "proof")
+		errIs(t, err, ErrSCRAMServerOption, name+": a proof")
+		s.Abandon("n")
+		s.RemoveCredential("u")
+		s.Stop()
+	}
+	// at most: an earlier test's goroutine may still be ending
+	isTrue(t, runtime.NumGoroutine() <= before, "no goroutine left by a refused option")
+	s, err := NewScramServerWithDecoyKey(key, WithHandshakeLimit(1), WithHandshakeLimit(maxHandshakeLimit),
+		WithHandshakeTimeout(time.Nanosecond), WithHandshakeTimeout(maxHandshakeTimeout))
+	noErr(t, err, "the ends of both ranges")
+	s.Stop()
+}
+
 func TestScramNonceUniqueness(t *testing.T) {
 	s, user, _, _ := setupScram(t)
 	seen := make(map[string]struct{}, 256)
@@ -632,6 +721,67 @@ func TestCredentialExportImportRoundTrip(t *testing.T) {
 	noErr(t, runHandshake(s, newTestScramClient("roundtrip", "SecurePassword123")), "handshake after import")
 }
 
+// encoding/json writes a credential in Export's form and reads that form
+// back, so a JSON body needs no map; of TOML the tags name the scalars under
+// the same keys and leave out the bytes, which are text through Export alone
+func TestCredentialJSONIsTheExportForm(t *testing.T) {
+	cred := testCredential(t, "u", "SecurePassword123")
+	raw, err := json.Marshal(cred)
+	noErr(t, err, "marshal the struct")
+	var asMap map[string]any
+	noErr(t, json.Unmarshal(raw, &asMap), "unmarshal")
+	imported, err := ImportCredential(asMap)
+	noErr(t, err, "ImportCredential of the struct's JSON")
+	isTrue(t, reflect.DeepEqual(imported, cred), "the struct's JSON imports as the credential")
+
+	raw, err = json.Marshal(cred.Export())
+	noErr(t, err, "marshal Export")
+	var decoded Credential
+	noErr(t, json.Unmarshal(raw, &decoded), "unmarshal into the struct")
+	isTrue(t, reflect.DeepEqual(&decoded, cred), "Export's JSON decodes as the credential")
+
+	typ := reflect.TypeFor[Credential]()
+	for i := range typ.NumField() {
+		field, want := typ.Field(i), typ.Field(i).Tag.Get("json")
+		if field.Type.Kind() == reflect.Slice {
+			want = "-"
+		}
+		eq(t, field.Tag.Get("toml"), want, field.Name+"'s toml tag")
+	}
+}
+
+// A key Export does not write is refused by name, one name and the same each
+// time, before anything is called missing: a misspelled key is the fault. The
+// name is cut at 64 runes: where a peer wrote the map, the length is its choice.
+func TestImportCredentialRefusesAnUnknownKey(t *testing.T) {
+	m := testCredential(t, "u", "SecurePassword123").Export()
+	delete(m, "argon_time")
+	m["stray"], m["argon_tiem"] = "x", 3
+	_, err := ImportCredential(m)
+	errIs(t, err, ErrCredUnknownKey, "stray keys")
+	isTrue(t, strings.Contains(err.Error(), `unknown key "argon_tiem"`), "the key named: "+err.Error())
+
+	_, err = ImportCredential(map[string]any{strings.Repeat("k", 65): 1})
+	isTrue(t, strings.HasSuffix(err.Error(), ` "`+strings.Repeat("k", 64)+`"`), "a long name cut: "+err.Error())
+}
+
+// One profile is one cost and one salt length, whoever the credentials name
+func TestSameProfileIsCostAndSaltLength(t *testing.T) {
+	a, b := testCredential(t, "a", "SecurePassword123"), testCredential(t, "b", "AnotherPassword456")
+	isTrue(t, a.SameProfile(b), "two users of one cost")
+	for name, change := range map[string]func(*Credential){
+		"time":        func(c *Credential) { c.ArgonTime++ },
+		"memory":      func(c *Credential) { c.ArgonMemory++ },
+		"threads":     func(c *Credential) { c.ArgonThreads++ },
+		"salt length": func(c *Credential) { c.Salt = make([]byte, len(c.Salt)+1) },
+	} {
+		other := *b
+		change(&other)
+		isTrue(t, !a.SameProfile(&other), "another "+name)
+	}
+	isTrue(t, !a.SameProfile(nil) && !(*Credential)(nil).SameProfile(a), "no credential, either way round")
+}
+
 func TestImportCredentialErrors(t *testing.T) {
 	cred := testCredential(t, "u", "SecurePassword123")
 	with := func(mutate func(map[string]any)) map[string]any {
@@ -654,20 +804,12 @@ func TestImportCredentialErrors(t *testing.T) {
 		{"salt too short", with(func(m map[string]any) { m["salt"] = b64(15) }), ErrSCRAMSaltTooShort},
 
 		{"time missing", with(func(m map[string]any) { delete(m, "argon_time") }), ErrCredMissingTime},
-		{"time wrong type", with(func(m map[string]any) { m["argon_time"] = "3" }), ErrCredInvalidType},
-		{"time fractional", with(func(m map[string]any) { m["argon_time"] = 3.5 }), ErrCredInvalidType},
-		{"time negative float", with(func(m map[string]any) { m["argon_time"] = float64(-1) }), ErrCredInvalidType},
-		{"time float overflow", with(func(m map[string]any) { m["argon_time"] = float64(math.MaxUint32 + 1) }), ErrCredInvalidType},
-		{"time negative int", with(func(m map[string]any) { m["argon_time"] = -1 }), ErrCredInvalidType},
 		{"time zero", with(func(m map[string]any) { m["argon_time"] = uint32(0) }), ErrSCRAMZeroParams},
 
 		{"memory missing", with(func(m map[string]any) { delete(m, "argon_memory") }), ErrCredMissingMemory},
 		{"memory zero", with(func(m map[string]any) { m["argon_memory"] = uint32(0) }), ErrSCRAMZeroParams},
 
 		{"threads missing", with(func(m map[string]any) { delete(m, "argon_threads") }), ErrCredMissingThreads},
-		{"threads wrong type", with(func(m map[string]any) { m["argon_threads"] = "4" }), ErrCredInvalidType},
-		{"threads overflow", with(func(m map[string]any) { m["argon_threads"] = float64(256) }), ErrCredInvalidType},
-		{"threads negative", with(func(m map[string]any) { m["argon_threads"] = -1 }), ErrCredInvalidType},
 		{"threads zero", with(func(m map[string]any) { m["argon_threads"] = uint8(0) }), ErrSCRAMZeroParams},
 
 		{"stored key missing", with(func(m map[string]any) { delete(m, "stored_key") }), ErrCredMissingStoredKey},
@@ -778,6 +920,9 @@ func FuzzImportCredential(f *testing.F) {
 		}
 		if got.ArgonTime == 0 || got.ArgonMemory == 0 || got.ArgonThreads == 0 {
 			t.Fatalf("accepted zero parameters: %+v", got)
+		}
+		if len(m) != len(got.Export()) {
+			t.Fatalf("accepted a map of %d keys", len(m))
 		}
 	})
 }

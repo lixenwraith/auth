@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -27,20 +28,22 @@ const (
 
 var (
 	ErrForm      = errors.New("signed: a token of another form")
-	ErrKeys      = errors.New("signed: a verifier holds 1 to 4 keys, a signer one of 64 bytes")
+	ErrKeys      = errors.New("signed: a verifier holds a domain and 1 to 4 keys of 32 bytes, a signer a key of 64")
 	ErrSignature = errors.New("signed: not signed by a key it is checked against")
 	ErrBody      = errors.New("signed: a body this verifier does not read")
 	ErrLife      = errors.New("signed: no life, or a longer one than the verifier takes")
 	ErrEarly     = errors.New("signed: from the future")
 	ErrExpired   = errors.New("signed: expired")
+	ErrWindows   = errors.New("signed: a verifier's windows are whole seconds, its Leeway zero or more and its MaxLife one or more")
 )
 
 // Message is the bytes a signature covers: the domain, a zero byte, then each
 // field behind its length, so no statement of one domain reads as another's
 // and no field runs into the next. A domain is a constant of the program,
-// never input: Message panics on an empty one or one holding a zero byte.
+// never input: Message panics on an empty one or one holding a zero byte,
+// and Sign and Seal through it. Verify and Open refuse one instead.
 func Message(domain string, fields ...[]byte) []byte {
-	if domain == "" || strings.IndexByte(domain, 0) >= 0 {
+	if !validDomain(domain) {
 		panic("signed: a domain is a constant without a zero byte")
 	}
 	n := len(domain) + 1
@@ -56,6 +59,10 @@ func Message(domain string, fields ...[]byte) []byte {
 	return out
 }
 
+func validDomain(domain string) bool {
+	return domain != "" && strings.IndexByte(domain, 0) < 0
+}
+
 // Sign is key's signature over Message(domain, fields...), nil for a key of
 // another size
 func Sign(key ed25519.PrivateKey, domain string, fields ...[]byte) []byte {
@@ -66,9 +73,10 @@ func Sign(key ed25519.PrivateKey, domain string, fields ...[]byte) []byte {
 }
 
 // Verify reports sig as key's over the same message. A key or a signature of
-// another size is refused, where crypto/ed25519 would panic on the key.
+// another size is refused, where crypto/ed25519 would panic on the key, and a
+// domain Message would panic on: a verifier's may come from a setting.
 func Verify(key ed25519.PublicKey, sig []byte, domain string, fields ...[]byte) bool {
-	return len(key) == ed25519.PublicKeySize && len(sig) == ed25519.SignatureSize &&
+	return len(key) == ed25519.PublicKeySize && len(sig) == ed25519.SignatureSize && validDomain(domain) &&
 		ed25519.Verify(key, Message(domain, fields...), sig)
 }
 
@@ -108,11 +116,37 @@ func Seal(key ed25519.PrivateKey, domain string, body Body) (*Token, error) {
 // Verifier is what a door checks one kind of token against: its domain, as
 // Message takes one, the signer's keys through a rotation, the skew it allows
 // either way and the longest life it takes. Without a MaxLife it takes none.
+// The two windows count in whole seconds: a fraction of one is dropped.
 type Verifier struct {
 	Domain  string
 	Keys    []ed25519.PublicKey
 	Leeway  time.Duration
 	MaxLife time.Duration
+}
+
+// Validate reports, before a first token, a verifier that opens nothing or
+// reads its fields by another rule than they say: the domain and the keys
+// under ErrKeys, the windows under ErrWindows. Open passes over a key of
+// another size; here it is named.
+func (v *Verifier) Validate() error {
+	switch {
+	case v == nil:
+		return fmt.Errorf("%w: no verifier", ErrKeys)
+	case !validDomain(v.Domain):
+		return fmt.Errorf("%w: Domain is empty or holds a zero byte", ErrKeys)
+	case len(v.Keys) == 0 || len(v.Keys) > MaxKeys:
+		return fmt.Errorf("%w: Keys holds %d", ErrKeys, len(v.Keys))
+	case v.Leeway < 0 || v.Leeway%time.Second != 0:
+		return fmt.Errorf("%w: Leeway", ErrWindows)
+	case v.MaxLife < time.Second || v.MaxLife%time.Second != 0:
+		return fmt.Errorf("%w: MaxLife", ErrWindows)
+	}
+	for i, key := range v.Keys {
+		if len(key) != ed25519.PublicKeySize {
+			return fmt.Errorf("%w: Keys[%d] is of another size", ErrKeys, i)
+		}
+	}
+	return nil
 }
 
 // Open checks t and decodes its body into body, a pointer: the size, then
@@ -122,7 +156,7 @@ func (v *Verifier) Open(t *Token, body Body, now time.Time) error {
 	if t == nil || len(t.Body) == 0 || len(t.Body) > MaxBody || len(t.Sig) != ed25519.SignatureSize {
 		return ErrForm
 	}
-	if len(v.Keys) == 0 || len(v.Keys) > MaxKeys {
+	if len(v.Keys) == 0 || len(v.Keys) > MaxKeys || !validDomain(v.Domain) {
 		return ErrKeys
 	}
 	signedBy := false

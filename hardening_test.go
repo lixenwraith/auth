@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -13,27 +14,40 @@ import (
 	"time"
 )
 
+// A cost outside the bounds is refused before the KDF by Validate and by every
+// entry, the PHC and the SCRAM ones each under their own sentinels, and all in
+// the words that name the field
 func TestArgonExecutionBounds(t *testing.T) {
 	for _, tc := range []struct {
 		memory, time uint32
 		threads      uint8
 		want         error
+		field        string
 	}{
-		{1, 1, 1, ErrArgonInvalidParams},
-		{MaxVerifyArgonMemory + 1, 1, 1, ErrPHCCostTooHigh},
-		{testArgonMemory, MaxVerifyArgonTime + 1, 1, ErrPHCCostTooHigh},
-		{testArgonMemory, 1, MaxVerifyArgonThreads + 1, ErrPHCCostTooHigh},
-		{MaxVerifyArgonMemory, MaxVerifyArgonTime, 1, ErrPHCCostTooHigh},
-		{math.MaxUint32, math.MaxUint32, math.MaxUint8, ErrPHCCostTooHigh},
+		{1, 1, 1, ErrArgonInvalidParams, "memory"},
+		{MaxVerifyArgonMemory + 1, 1, 1, ErrPHCCostTooHigh, "memory"},
+		{testArgonMemory, MaxVerifyArgonTime + 1, 1, ErrPHCCostTooHigh, "time"},
+		{testArgonMemory, 1, MaxVerifyArgonThreads + 1, ErrPHCCostTooHigh, "threads"},
+		{MaxVerifyArgonMemory, MaxVerifyArgonTime, 1, ErrPHCCostTooHigh, "memory*time"},
+		{math.MaxUint32, math.MaxUint32, math.MaxUint8, ErrPHCCostTooHigh, "memory"},
 	} {
-		_, err := HashPassword("password123", WithMemory(tc.memory), WithTime(tc.time), WithThreads(tc.threads))
+		named := func(err error, ctx string) {
+			t.Helper()
+			isTrue(t, strings.Contains(err.Error(), ": "+tc.field), ctx+" names "+tc.field+": "+err.Error())
+		}
+		err := Cost{Time: tc.time, Memory: tc.memory, Threads: tc.threads}.Validate()
+		errIs(t, err, tc.want, "validate bounds")
+		named(err, "validate")
+		_, err = HashPassword("password123", WithMemory(tc.memory), WithTime(tc.time), WithThreads(tc.threads))
 		errIs(t, err, tc.want, "hash bounds")
+		named(err, "hash")
 		_, err = DeriveCredential("u", "password123", make([]byte, 16), tc.time, tc.memory, tc.threads)
 		if tc.want == ErrArgonInvalidParams {
 			errIs(t, err, ErrSCRAMZeroParams, "derive invalid")
 		} else {
 			errIs(t, err, ErrSCRAMParamsTooLarge, "derive bounds")
 		}
+		named(err, "derive")
 	}
 	_, err := DeriveCredential("u", "password123", make([]byte, MaxArgonSaltLen+1), 1, 8, 1)
 	errIs(t, err, ErrSCRAMSaltTooLong, "derive salt bound")
@@ -63,25 +77,40 @@ func TestNewCredentialAndOwnership(t *testing.T) {
 	errIs(t, err, ErrWeakPassword, "new credential password policy")
 }
 
+// A cost field is read from whatever number a decoder made of it: any integer
+// kind, an integral float, a json.Number. A whole number the field cannot hold
+// is out of range; a fraction, an infinity or no number is of the wrong type.
 func TestCredentialImportNumericTypes(t *testing.T) {
 	cred, err := NewCredential("u", "password123", cheapArgon...)
 	noErr(t, err, "new")
-	for _, values := range [][3]any{
-		{int64(1), int64(testArgonMemory), int64(1)},
-		{uint64(1), uint64(testArgonMemory), uint64(1)},
-		{json.Number("1"), json.Number("8192"), json.Number("1")},
-	} {
+	imported := func(field string, value any) error {
 		m := cred.Export()
-		m["argon_time"], m["argon_memory"], m["argon_threads"] = values[0], values[1], values[2]
+		m[field] = value
 		_, err := ImportCredential(m)
-		noErr(t, err, "import numeric types")
+		return err
 	}
-	for _, bad := range []any{math.NaN(), math.Inf(1), math.Inf(-1), json.Number("1.5"), uint64(math.MaxUint64), int64(-1)} {
-		for _, field := range []string{"argon_time", "argon_memory", "argon_threads"} {
-			m := cred.Export()
-			m[field] = bad
-			_, err := ImportCredential(m)
-			errIs(t, err, ErrCredInvalidType, "invalid number")
+	kinds := func(n int) []any {
+		return []any{n, int8(n), int16(n), int32(n), int64(n), uint(n), uint8(n), uint16(n), uint32(n), uint64(n),
+			float32(n), float64(n), json.Number(strconv.Itoa(n))}
+	}
+	for field, n := range map[string]int{"argon_time": 1, "argon_memory": 8, "argon_threads": 1} {
+		for _, value := range kinds(n) {
+			noErr(t, imported(field, value), fmt.Sprintf("%s as %T", field, value))
+		}
+	}
+	fields := []string{"argon_time", "argon_memory", "argon_threads"}
+	for _, out := range []any{-1, int8(-1), int64(-1), float64(-1), float64(math.MaxUint32 + 1), 1e300, uint64(math.MaxUint64),
+		json.Number("-1"), json.Number("99999999999999999999")} {
+		for _, field := range fields {
+			errIs(t, imported(field, out), ErrCredOutOfRange, fmt.Sprintf("%s as %T(%v)", field, out, out))
+		}
+	}
+	for _, out := range []any{256, float64(256), json.Number("256")} {
+		errIs(t, imported("argon_threads", out), ErrCredOutOfRange, fmt.Sprintf("threads as %T(%v)", out, out))
+	}
+	for _, bad := range []any{math.NaN(), math.Inf(1), math.Inf(-1), 3.5, json.Number("1.5"), json.Number(""), "3", true, nil} {
+		for _, field := range fields {
+			errIs(t, imported(field, bad), ErrCredInvalidType, fmt.Sprintf("%s as %T(%v)", field, bad, bad))
 		}
 	}
 	for _, field := range []string{"salt", "stored_key", "server_key"} {
@@ -222,21 +251,65 @@ func TestScramClientRejectsKDFDowngrade(t *testing.T) {
 	}
 }
 
-// A challenge past the client's ceiling is refused before any derivation: a
-// hostile server otherwise spends the package's whole budget on every login
-func TestScramClientRefusesACostPastItsCeiling(t *testing.T) {
-	c := NewScramClient("u", "password123", WithMinArgonCost(1, 8), WithMaxArgonCost(2, 64))
-	for _, cost := range [][2]uint32{{3, 64}, {2, 65}} {
-		first, err := c.StartAuthentication()
-		noErr(t, err, "start")
-		_, err = c.ProcessServerFirstMessage(ServerFirstMessage{
-			FullNonce: first.ClientNonce + "server", Salt: "AAAAAAAAAAAAAAAAAAAAAA==",
-			ArgonTime: cost[0], ArgonMemory: cost[1], ArgonThreads: 1,
-		})
-		errIs(t, err, ErrSCRAMParamsTooLarge, "a cost past the ceiling")
+// challengedAt answers a well-formed challenge of cost: nil once the client
+// has derived its proof, the client's refusal before any derivation
+func challengedAt(t *testing.T, c *ScramClient, cost Cost) error {
+	t.Helper()
+	first, err := c.StartAuthentication()
+	noErr(t, err, "start")
+	_, err = c.ProcessServerFirstMessage(ServerFirstMessage{
+		FullNonce: first.ClientNonce + "server", Salt: "AAAAAAAAAAAAAAAAAAAAAA==",
+		ArgonTime: cost.Time, ArgonMemory: cost.Memory, ArgonThreads: cost.Threads,
+	})
+	return err
+}
+
+// A challenge past the client's ceiling is refused before any derivation, and
+// the ceiling is twice the floor unless one is given: a hostile server spends
+// no more than that on a login it is shown, never the package's whole budget
+func TestScramClientCeilingIsTwiceItsFloorUnlessGiven(t *testing.T) {
+	floor, given := WithMinArgonCost(1, 8), WithMaxArgonCost(2, 64)
+	for _, tc := range []struct {
+		name string
+		opts []ScramClientOption
+		cost Cost
+		ok   bool
+	}{
+		{"twice the floor", []ScramClientOption{floor}, Cost{2, 16, 1}, true},
+		{"a pass past twice the floor", []ScramClientOption{floor}, Cost{3, 16, 1}, false},
+		{"a KiB past twice the floor", []ScramClientOption{floor}, Cost{2, 17, 1}, false},
+		{"the ceiling given", []ScramClientOption{floor, given}, Cost{2, 64, 1}, true},
+		{"a pass past the ceiling given", []ScramClientOption{floor, given}, Cost{3, 64, 1}, false},
+		{"a KiB past the ceiling given", []ScramClientOption{floor, given}, Cost{2, 65, 1}, false},
+		{"seven passes at the default floor", nil, Cost{2*DefaultArgonTime + 1, DefaultArgonMemory, 1}, false},
+		{"129 MiB at the default floor", nil, Cost{DefaultArgonTime, 2*DefaultArgonMemory + 1024, 1}, false},
+	} {
+		err := challengedAt(t, NewScramClient("u", "password123", tc.opts...), tc.cost)
+		if tc.ok {
+			noErr(t, err, tc.name)
+		} else {
+			errIs(t, err, ErrSCRAMParamsTooLarge, tc.name)
+		}
 	}
-	_, err := NewScramClient("u", "password123", WithMinArgonCost(3, 64), WithMaxArgonCost(2, 64)).StartAuthentication()
-	errIs(t, err, ErrSCRAMParamsTooLarge, "a ceiling under the floor")
+	for name, opts := range map[string][]ScramClientOption{
+		"a ceiling under the floor": {WithMinArgonCost(3, 64), WithMaxArgonCost(2, 64)},
+		"a ceiling of zero":         {floor, WithMaxArgonCost(0, 0)},
+	} {
+		_, err := NewScramClient("u", "password123", opts...).StartAuthentication()
+		errIs(t, err, ErrSCRAMParamsTooLarge, name)
+	}
+}
+
+// A client bounds a challenge's lanes, at the package's limit unless it sets
+// its own: a host that runs one lane refuses a challenge that asks for more
+func TestScramClientBoundsAChallengesLanes(t *testing.T) {
+	floor := WithMinArgonCost(1, 8)
+	noErr(t, challengedAt(t, NewScramClient("u", "password123", floor), Cost{1, 16, 2}), "two lanes by default")
+	oneLane := NewScramClient("u", "password123", floor, WithMaxArgonThreads(1))
+	errIs(t, challengedAt(t, oneLane, Cost{1, 16, 2}), ErrSCRAMParamsTooLarge, "two lanes at a ceiling of one")
+	noErr(t, challengedAt(t, oneLane, Cost{1, 16, 1}), "one lane at a ceiling of one")
+	_, err := NewScramClient("u", "password123", floor, WithMaxArgonThreads(0)).StartAuthentication()
+	errIs(t, err, ErrSCRAMParamsTooLarge, "a ceiling of no lanes")
 }
 
 // A hello reads the front of the handshake order and no further: the oldest

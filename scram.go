@@ -9,8 +9,10 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"math"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,31 +25,48 @@ import (
 )
 
 const (
-	// ScramHandshakeTimeout defines maximum time for completing SCRAM handshake
+	// ScramHandshakeTimeout is how long a handshake has to finish: a client's,
+	// and a server's unless WithHandshakeTimeout gives it another
 	ScramHandshakeTimeout = 30 * time.Second
 	// ScramCleanupInterval defines how often expired handshakes are cleaned
 	ScramCleanupInterval = 15 * time.Second
-	// ScramMaxHandshakes bounds concurrent in-flight handshakes. Caps memory,
-	// not compute: per client-first server cost is one HMAC. Rate limiting
-	// upstream remains the control for connection floods.
+	// ScramMaxHandshakes bounds a server's handshakes in flight unless
+	// WithHandshakeLimit gives it another. Caps memory, not compute: a hello
+	// costs one HMAC. Rate limiting upstream remains the control for floods.
 	ScramMaxHandshakes = 4096
 	MaxUsernameLen     = 256
 	MaxClientNonceLen  = 256
 	MaxFullNonceLen    = 512
 	// MaxChannelBindingLen fits a SHA-512 certificate hash or an RFC 9266 exporter
 	MaxChannelBindingLen = 64
+	// MinDecoyKeyLen is the least key NewScramServerWithDecoyKey takes
+	MinDecoyKeyLen = 32
 )
 
 // Credential is one user's verifier: what a server checks a proof against,
-// never the password
+// never the password. encoding/json writes Export's form and reads it by its
+// own rules (a key in any case, a stray one passed over): ImportCredential is
+// the strict reader, and a decoded struct is not yet a validated one. Of TOML
+// the tags name the scalars alone: the bytes are base64 text through Export.
 type Credential struct {
-	Username     string
-	Salt         []byte
-	ArgonTime    uint32
-	ArgonMemory  uint32
-	ArgonThreads uint8
-	StoredKey    []byte // SHA256(ClientKey)
-	ServerKey    []byte
+	Username     string `toml:"username" json:"username"`
+	Salt         []byte `toml:"-" json:"salt"`
+	ArgonTime    uint32 `toml:"argon_time" json:"argon_time"`
+	ArgonMemory  uint32 `toml:"argon_memory" json:"argon_memory"`
+	ArgonThreads uint8  `toml:"argon_threads" json:"argon_threads"`
+	StoredKey    []byte `toml:"-" json:"stored_key"` // SHA256(ClientKey)
+	ServerKey    []byte `toml:"-" json:"server_key"`
+}
+
+// Cost is the Argon2id cost the credential was derived at
+func (c *Credential) Cost() Cost {
+	return Cost{Time: c.ArgonTime, Memory: c.ArgonMemory, Threads: c.ArgonThreads}
+}
+
+// SameProfile reports two credentials of one cost and salt length: what a
+// server's credentials share, so a challenge tells no account from another
+func (c *Credential) SameProfile(other *Credential) bool {
+	return c != nil && other != nil && c.Cost() == other.Cost() && len(c.Salt) == len(other.Salt)
 }
 
 // Export is the credential as a configuration file or a JSON body carries it
@@ -63,8 +82,22 @@ func (c *Credential) Export() map[string]any {
 	}
 }
 
-// ImportCredential reads what Export wrote and validates it
+// ImportCredential reads what Export wrote, as a TOML or a JSON decoder hands
+// it over, and validates it. A key Export does not write is refused by name:
+// a misspelled one would otherwise read as a missing one, or pass unseen.
 func ImportCredential(data map[string]any) (*Credential, error) {
+	known := (&Credential{}).Export()
+	var unknown []string
+	for key := range data {
+		if _, ok := known[key]; !ok {
+			unknown = append(unknown, key)
+		}
+	}
+	if len(unknown) > 0 {
+		// cut at 64 runes: where the map was a peer's JSON, the name's length is its choice
+		return nil, fmt.Errorf("%w %.64q", ErrCredUnknownKey, slices.Min(unknown))
+	}
+
 	username, ok := data["username"].(string)
 	if !ok {
 		return nil, ErrCredMissingUsername
@@ -86,7 +119,7 @@ func ImportCredential(data map[string]any) (*Credential, error) {
 		}
 		n, err := credentialNumber(v, bits)
 		if err != nil {
-			return 0, fmt.Errorf("%w: %s", ErrCredInvalidType, key)
+			return 0, fmt.Errorf("%w: %s", err, key)
 		}
 		return n, nil
 	}
@@ -132,38 +165,26 @@ func ImportCredential(data map[string]any) (*Credential, error) {
 	return c, nil
 }
 
+// credentialNumber reads a field of bits bits from a number of any integer
+// kind, an integral float or a json.Number, whichever a decoder made of it,
+// all by their decimal text so one rule judges them. A whole number with a
+// minus sign or past the field is out of range; anything else is no number.
 func credentialNumber(value any, bits int) (uint64, error) {
-	var n uint64
-	switch v := value.(type) {
-	case json.Number:
-		return strconv.ParseUint(string(v), 10, bits)
-	case float64:
-		if math.IsNaN(v) || v < 0 || v > math.MaxUint32 || v != math.Trunc(v) {
-			return 0, ErrCredInvalidType
-		}
-		n = uint64(v)
-	case int:
-		if v < 0 {
-			return 0, ErrCredInvalidType
-		}
-		n = uint64(v)
-	case int64:
-		if v < 0 {
-			return 0, ErrCredInvalidType
-		}
-		n = uint64(v)
-	case uint:
-		n = uint64(v)
-	case uint64:
-		n = v
-	case uint32:
-		n = uint64(v)
-	case uint8:
-		n = uint64(v)
-	default:
-		return 0, ErrCredInvalidType
+	text, _ := value.(json.Number) // what is no number leaves no text, which parses as none
+	switch v := reflect.ValueOf(value); {
+	case v.CanInt():
+		text = json.Number(strconv.FormatInt(v.Int(), 10))
+	case v.CanUint():
+		text = json.Number(strconv.FormatUint(v.Uint(), 10))
+	case v.CanFloat():
+		text = json.Number(strconv.FormatFloat(v.Float(), 'f', -1, 64))
 	}
-	if n > (uint64(1)<<bits)-1 {
+	digits, negative := strings.CutPrefix(string(text), "-")
+	n, err := strconv.ParseUint(digits, 10, bits)
+	switch {
+	case errors.Is(err, strconv.ErrRange), err == nil && negative:
+		return 0, ErrCredOutOfRange
+	case err != nil:
 		return 0, ErrCredInvalidType
 	}
 	return n, nil
@@ -175,13 +196,13 @@ func (c *Credential) Validate() error {
 	if c == nil {
 		return ErrInvalidCredentials
 	}
-	if err := validateUsername(c.Username); err != nil {
+	if err := ValidateUsername(c.Username); err != nil {
 		return err
 	}
 	if err := validateSalt(c.Salt); err != nil {
 		return err
 	}
-	if err := checkScramCost(c.ArgonMemory, c.ArgonTime, c.ArgonThreads); err != nil {
+	if err := checkScramCost(c.Cost()); err != nil {
 		return err
 	}
 	if len(c.StoredKey) != sha256.Size {
@@ -193,7 +214,9 @@ func (c *Credential) Validate() error {
 	return nil
 }
 
-func validateUsername(username string) error {
+// ValidateUsername is the rule both sides hold a name to: 1 to MaxUsernameLen
+// bytes of UTF-8 without a comma, an equals sign or a control character
+func ValidateUsername(username string) error {
 	if username == "" || len(username) > MaxUsernameLen || !utf8.ValidString(username) {
 		return ErrSCRAMInvalidUsername
 	}
@@ -227,26 +250,21 @@ func validateSalt(salt []byte) error {
 	return nil
 }
 
-func checkScramCost(memory, time uint32, threads uint8) error {
-	if time == 0 || threads == 0 || memory < 8*uint32(threads) {
-		return ErrSCRAMZeroParams
-	}
-	if err := checkArgonCost(memory, time, threads); err != nil {
-		return ErrSCRAMParamsTooLarge
-	}
-	return nil
+// checkScramCost is Cost.Validate under the SCRAM sentinels
+func checkScramCost(c Cost) error {
+	return c.check(ErrSCRAMZeroParams, ErrSCRAMParamsTooLarge)
 }
 
 // NewCredential provisions a credential with a fresh random salt and one KDF
 // pass. The same options and password policy as HashPassword apply.
 func NewCredential(username, password string, opts ...Option) (*Credential, error) {
-	if err := validateUsername(username); err != nil {
+	if err := ValidateUsername(username); err != nil {
 		return nil, err
 	}
-	if len(password) < 8 {
+	if len(password) < MinPasswordLen {
 		return nil, ErrWeakPassword
 	}
-	params := &argonParams{time: DefaultArgonTime, memory: DefaultArgonMemory, threads: DefaultArgonThreads}
+	params := &argonParams{Cost: DefaultCost()}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(params)
@@ -254,18 +272,19 @@ func NewCredential(username, password string, opts ...Option) (*Credential, erro
 	}
 	salt := make([]byte, DefaultArgonSaltLen)
 	rand.Read(salt)
-	return DeriveCredential(username, password, salt, params.time, params.memory, params.threads)
+	return DeriveCredential(username, password, salt, params.Time, params.Memory, params.Threads)
 }
 
-// DeriveCredential runs the KDF over password under the salt and cost given
+// DeriveCredential runs the KDF over password under the salt and cost given.
+// It sets no minimum length, so a password older than MinPasswordLen derives.
 func DeriveCredential(username, password string, salt []byte, time, memory uint32, threads uint8) (*Credential, error) {
-	if err := validateUsername(username); err != nil {
+	if err := ValidateUsername(username); err != nil {
 		return nil, err
 	}
 	if err := validateSalt(salt); err != nil {
 		return nil, err
 	}
-	if err := checkScramCost(memory, time, threads); err != nil {
+	if err := checkScramCost(Cost{Time: time, Memory: memory, Threads: threads}); err != nil {
 		return nil, err
 	}
 	if len(password) > MaxPasswordLen {
@@ -296,32 +315,88 @@ type ScramServer struct {
 	order         *list.List // oldest first: one timeout makes creation order expiry order
 	decoyKey      []byte     // HMAC key for stable decoy salts
 	decoyTemplate Credential // param/salt-length shape mirrored to unknown users
+	serverLimits
 	mu            sync.RWMutex
 	cleanupTicker *time.Ticker
 	cleanupStop   chan struct{}
 	stopOnce      sync.Once
-	stopped       bool
+	refused       error // why no step runs: ErrSCRAMStopped, or the option it was made with
+}
+
+// serverLimits is what the server options set, before a server exists
+type serverLimits struct {
+	limit   int           // handshakes in flight
+	timeout time.Duration // of one handshake
+}
+
+// ScramServerOption sets one server's limit in place of the package's. A
+// value outside its range is refused: by NewScramServerWithDecoyKey's error,
+// or by every step of the server NewScramServer returns. Nil ones are ignored.
+type ScramServerOption func(*serverLimits) error
+
+// the most WithHandshakeLimit and WithHandshakeTimeout take
+const (
+	maxHandshakeLimit   = 1 << 20
+	maxHandshakeTimeout = time.Hour
+)
+
+// WithHandshakeLimit sets how many handshakes the server holds in flight, from
+// 1 to 1<<20, in place of ScramMaxHandshakes
+func WithHandshakeLimit(n int) ScramServerOption {
+	return func(l *serverLimits) error {
+		if n < 1 || n > maxHandshakeLimit {
+			return fmt.Errorf("%w: a handshake limit is 1 to %d", ErrSCRAMServerOption, maxHandshakeLimit)
+		}
+		l.limit = n
+		return nil
+	}
+}
+
+// WithHandshakeTimeout sets how long a client has from the challenge to its
+// proof, over zero and an hour at most, in place of ScramHandshakeTimeout. A
+// client still gives its own exchange ScramHandshakeTimeout.
+func WithHandshakeTimeout(d time.Duration) ScramServerOption {
+	return func(l *serverLimits) error {
+		if d <= 0 || d > maxHandshakeTimeout {
+			return fmt.Errorf("%w: a handshake timeout is over 0 and at most %v", ErrSCRAMServerOption, maxHandshakeTimeout)
+		}
+		l.timeout = d
+		return nil
+	}
 }
 
 // NewScramServer uses a random per-instance decoy key. For restarts or replicas,
 // use NewScramServerWithDecoyKey with a stable, shared, secret key.
-func NewScramServer() *ScramServer {
-	key := make([]byte, 32)
+func NewScramServer(opts ...ScramServerOption) *ScramServer {
+	key := make([]byte, MinDecoyKeyLen)
 	rand.Read(key)
-	s, _ := NewScramServerWithDecoyKey(key)
+	s, err := NewScramServerWithDecoyKey(key, opts...)
 	clear(key)
+	if err != nil {
+		s = &ScramServer{refused: err}
+		s.stopOnce.Do(func() {}) // nothing was started for Stop to end
+	}
 	return s
 }
 
 // NewScramServerWithDecoyKey keeps unknown-user salts stable across restarts and
 // replicas. Persist a cryptographically random key separately from credentials.
-func NewScramServerWithDecoyKey(key []byte) (*ScramServer, error) {
-	if len(key) < 32 {
+func NewScramServerWithDecoyKey(key []byte, opts ...ScramServerOption) (*ScramServer, error) {
+	if len(key) < MinDecoyKeyLen {
 		return nil, ErrSCRAMDecoyKey
+	}
+	limits := serverLimits{limit: ScramMaxHandshakes, timeout: ScramHandshakeTimeout}
+	for _, opt := range opts {
+		if opt == nil {
+			continue
+		}
+		if err := opt(&limits); err != nil {
+			return nil, err
+		}
 	}
 	s := &ScramServer{
 		credentials: make(map[string]*Credential), handshakes: make(map[string]*handshake), order: list.New(),
-		decoyKey:      append([]byte(nil), key...),
+		decoyKey: append([]byte(nil), key...), serverLimits: limits,
 		cleanupTicker: time.NewTicker(ScramCleanupInterval), cleanupStop: make(chan struct{}),
 	}
 	go s.cleanupLoop()
@@ -345,7 +420,7 @@ func (s *ScramServer) decoySalt(username string) []byte {
 func (s *ScramServer) Stop() {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
-		s.stopped = true
+		s.refused = ErrSCRAMStopped
 		clear(s.handshakes)
 		s.order.Init()
 		clear(s.credentials)
@@ -376,7 +451,7 @@ func (s *ScramServer) cleanupExpiredHandshakes() {
 // evictExpiredLocked drops timed-out handshakes from the front of the order,
 // leaving any whose proof is being checked to its verifier. Caller holds s.mu.
 func (s *ScramServer) evictExpiredLocked(now time.Time) {
-	cutoff := now.Add(-ScramHandshakeTimeout)
+	cutoff := now.Add(-s.timeout)
 	for e := s.order.Front(); e != nil; {
 		h := e.Value.(*handshake)
 		if !h.createdAt.Before(cutoff) {
@@ -412,7 +487,7 @@ func (s *ScramServer) dropLocked(h *handshake) {
 // table drops its oldest handshake not being verified, before the lookup, so
 // known and unknown fare alike; ErrSCRAMTooManyHandshakes means all are.
 func (s *ScramServer) ProcessClientFirstMessage(username, clientNonce string) (ServerFirstMessage, error) {
-	if err := validateUsername(username); err != nil {
+	if err := ValidateUsername(username); err != nil {
 		return ServerFirstMessage{}, err
 	}
 	if !validNonce(clientNonce, MaxClientNonceLen) {
@@ -421,14 +496,14 @@ func (s *ScramServer) ProcessClientFirstMessage(username, clientNonce string) (S
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if s.stopped {
-		return ServerFirstMessage{}, ErrSCRAMStopped
+	if s.refused != nil {
+		return ServerFirstMessage{}, s.refused
 	}
 
 	// the timed-out go first, then the cap: a full table drops its oldest
 	now := time.Now()
 	s.evictExpiredLocked(now)
-	if len(s.handshakes) >= ScramMaxHandshakes && !s.dropOldestLocked() {
+	if len(s.handshakes) >= s.limit && !s.dropOldestLocked() {
 		return ServerFirstMessage{}, ErrSCRAMTooManyHandshakes
 	}
 
@@ -471,9 +546,9 @@ func (s *ScramServer) ProcessClientFinalMessage(fullNonce, clientProof string, o
 	}
 	// Lookup + CAS under one write lock; closes the sweep race
 	s.mu.Lock()
-	if s.stopped {
+	if s.refused != nil {
 		s.mu.Unlock()
-		return ServerFinalMessage{}, ErrSCRAMStopped
+		return ServerFinalMessage{}, s.refused
 	}
 	state, exists := s.handshakes[fullNonce]
 	if !exists {
@@ -495,7 +570,7 @@ func (s *ScramServer) ProcessClientFinalMessage(fullNonce, clientProof string, o
 		s.mu.Unlock()
 	}()
 
-	if time.Since(state.createdAt) > ScramHandshakeTimeout {
+	if time.Since(state.createdAt) > s.timeout {
 		return ServerFinalMessage{}, ErrSCRAMTimeout
 	}
 
@@ -536,10 +611,10 @@ func (s *ScramServer) ProcessClientFinalMessage(fullNonce, clientProof string, o
 	// Linearize successful authentication against credential replacement/removal.
 	s.mu.RLock()
 	current := s.credentials[state.username]
-	stopped := s.stopped
+	refused := s.refused
 	s.mu.RUnlock()
-	if stopped {
-		return ServerFinalMessage{}, ErrSCRAMStopped
+	if refused != nil {
+		return ServerFinalMessage{}, refused
 	}
 	if current != state.credential {
 		return ServerFinalMessage{}, ErrInvalidCredentials
@@ -556,6 +631,7 @@ func (s *ScramServer) ProcessClientFinalMessage(fullNonce, clientProof string, o
 
 // AddCredential validates and copies a credential. Replacing one invalidates
 // that user's pending handshakes. The caller may reuse its slices after return.
+// The first one sets the profile every later one shares, for the server's life.
 func (s *ScramServer) AddCredential(cred *Credential) error {
 	if err := cred.Validate(); err != nil {
 		return err
@@ -566,11 +642,11 @@ func (s *ScramServer) AddCredential(cred *Credential) error {
 	copy.ServerKey = append([]byte(nil), cred.ServerKey...)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.stopped {
-		return ErrSCRAMStopped
+	if s.refused != nil {
+		return s.refused
 	}
-	t := s.decoyTemplate
-	if t.ArgonTime != 0 && (t.ArgonTime != copy.ArgonTime || t.ArgonMemory != copy.ArgonMemory || t.ArgonThreads != copy.ArgonThreads || len(t.Salt) != len(copy.Salt)) {
+	t := &s.decoyTemplate
+	if t.ArgonTime != 0 && !t.SameProfile(&copy) {
 		return ErrSCRAMCredentialProfile
 	}
 	s.invalidateHandshakesLocked(copy.Username)
@@ -585,7 +661,7 @@ func (s *ScramServer) AddCredential(cred *Credential) error {
 }
 
 // Abandon frees a handshake whose client went away after the challenge, so an
-// exchange nobody will finish is not held for ScramHandshakeTimeout. A handshake
+// exchange nobody will finish is not held for the handshake timeout. A handshake
 // whose proof is being verified is left to its verifier; an unknown nonce is a no-op.
 func (s *ScramServer) Abandon(fullNonce string) {
 	s.mu.Lock()
@@ -630,11 +706,9 @@ type ScramClient struct {
 	handshakeUsername string
 	authMessage       string
 	serverKey         []byte
-	startTime         time.Time // Track handshake start
-	minArgonTime      uint32
-	minArgonMemory    uint32
-	maxArgonTime      uint32
-	maxArgonMemory    uint32
+	startTime         time.Time
+	floor, ceiling    Cost // the band a challenge is held to; the floor's lanes are 1
+	ceilingGiven      bool
 }
 
 // ScramClientOption configures client policy at construction time.
@@ -646,34 +720,45 @@ type ScramClientOption func(*ScramClient)
 // rejects invalid configuration; reducing these values weakens password safety.
 func WithMinArgonCost(time, memory uint32) ScramClientOption {
 	return func(c *ScramClient) {
-		c.minArgonTime, c.minArgonMemory = time, memory
+		c.floor.Time, c.floor.Memory = time, memory
 	}
 }
 
 // WithMaxArgonCost sets the most iterations and memory (KiB) a challenge may
-// ask of this client, the package's execution limits by default: a hostile
-// server otherwise spends up to those on every login it is shown.
+// ask of this client, twice its floor by default: a hostile server otherwise
+// spends the package's whole budget on every login it is shown.
 func WithMaxArgonCost(time, memory uint32) ScramClientOption {
 	return func(c *ScramClient) {
-		c.maxArgonTime, c.maxArgonMemory = time, memory
+		c.ceiling.Time, c.ceiling.Memory, c.ceilingGiven = time, memory, true
 	}
 }
 
-// NewScramClient creates a client with a minimum KDF cost matching the package's
-// production defaults. Override only for a trusted, explicitly chosen profile.
+// WithMaxArgonThreads sets the most lanes a challenge may ask, the package's
+// limit by default. Lanes change no work: this is for a host that runs fewer.
+func WithMaxArgonThreads(threads uint8) ScramClientOption {
+	return func(c *ScramClient) {
+		c.ceiling.Threads = threads
+	}
+}
+
+// NewScramClient creates a client whose floor is the package's production
+// defaults and whose ceiling is twice its floor. Override only for a trusted,
+// explicitly chosen profile.
 func NewScramClient(username, password string, opts ...ScramClientOption) *ScramClient {
 	c := &ScramClient{
-		Username:       username,
-		Password:       password,
-		minArgonTime:   DefaultArgonTime,
-		minArgonMemory: DefaultArgonMemory,
-		maxArgonTime:   MaxVerifyArgonTime,
-		maxArgonMemory: MaxVerifyArgonMemory,
+		Username: username,
+		Password: password,
+		floor:    Cost{Time: DefaultArgonTime, Memory: DefaultArgonMemory, Threads: 1},
+		ceiling:  Cost{Threads: MaxVerifyArgonThreads},
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
+	}
+	if !c.ceilingGiven {
+		// a floor this would overflow is past the budget, and refused first
+		c.ceiling.Time, c.ceiling.Memory = 2*c.floor.Time, 2*c.floor.Memory
 	}
 	return c
 }
@@ -681,13 +766,13 @@ func NewScramClient(username, password string, opts ...ScramClientOption) *Scram
 // StartAuthentication opens an exchange and returns its first message
 func (c *ScramClient) StartAuthentication() (ClientFirstRequest, error) {
 	c.Reset()
-	if err := checkScramCost(c.minArgonMemory, c.minArgonTime, 1); err != nil {
+	if err := checkScramCost(c.floor); err != nil {
 		return ClientFirstRequest{}, err
 	}
-	if c.maxArgonTime < c.minArgonTime || c.maxArgonMemory < c.minArgonMemory {
-		return ClientFirstRequest{}, ErrSCRAMParamsTooLarge
+	if !c.ceiling.AtLeast(c.floor) || c.ceiling.Threads < c.floor.Threads {
+		return ClientFirstRequest{}, fmt.Errorf("%w: the client's ceiling is under its floor", ErrSCRAMParamsTooLarge)
 	}
-	if err := validateUsername(c.Username); err != nil {
+	if err := ValidateUsername(c.Username); err != nil {
 		return ClientFirstRequest{}, err
 	}
 	// Reject oversized password before the handshake commits to a KDF pass
@@ -740,17 +825,20 @@ func (c *ScramClient) ProcessServerFirstMessage(msg ServerFirstMessage, opts ...
 	if err := validateSalt(salt); err != nil {
 		return ClientFinalRequest{}, err
 	}
-	if err := checkScramCost(msg.ArgonMemory, msg.ArgonTime, msg.ArgonThreads); err != nil {
+	cost := Cost{Time: msg.ArgonTime, Memory: msg.ArgonMemory, Threads: msg.ArgonThreads}
+	if err := checkScramCost(cost); err != nil {
 		return ClientFinalRequest{}, err
 	}
-	if msg.ArgonTime < c.minArgonTime || msg.ArgonMemory < c.minArgonMemory {
-		return ClientFinalRequest{}, ErrSCRAMParamsTooSmall
+	if !cost.AtLeast(c.floor) {
+		return ClientFinalRequest{}, fmt.Errorf("%w: a challenge of t=%d, %d KiB under the floor of t=%d, %d KiB",
+			ErrSCRAMParamsTooSmall, cost.Time, cost.Memory, c.floor.Time, c.floor.Memory)
 	}
-	if msg.ArgonTime > c.maxArgonTime || msg.ArgonMemory > c.maxArgonMemory {
-		return ClientFinalRequest{}, ErrSCRAMParamsTooLarge
+	if !c.ceiling.AtLeast(cost) || cost.Threads > c.ceiling.Threads {
+		return ClientFinalRequest{}, fmt.Errorf("%w: a challenge of t=%d, %d KiB, p=%d over the ceiling of t=%d, %d KiB, p=%d",
+			ErrSCRAMParamsTooLarge, cost.Time, cost.Memory, cost.Threads, c.ceiling.Time, c.ceiling.Memory, c.ceiling.Threads)
 	}
 
-	saltedPassword := argon2.IDKey([]byte(c.Password), salt, msg.ArgonTime, msg.ArgonMemory, msg.ArgonThreads, 32)
+	saltedPassword := argon2.IDKey([]byte(c.Password), salt, cost.Time, cost.Memory, cost.Threads, DefaultArgonKeyLen)
 	defer clear(saltedPassword)
 
 	clientKey := computeHMAC(saltedPassword, []byte("Client Key"))

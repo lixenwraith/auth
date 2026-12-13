@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -118,6 +120,59 @@ func TestHashPasswordOptions(t *testing.T) {
 	h, err = HashPassword(pw, WithMemory(64*1024), WithMemory(testArgonMemory), WithTime(1), WithThreads(1))
 	noErr(t, err, "repeated option")
 	eq(t, strings.Split(h, "$")[3], fmt.Sprintf("m=%d,t=1,p=1", testArgonMemory), "last option applied")
+}
+
+// WithCost spends a settings file's cost as given and refuses a zero field,
+// which WithTime, WithMemory and WithThreads would turn into the default
+func TestWithCostRefusesAZeroField(t *testing.T) {
+	const pw = "testPassword123"
+	cost := Cost{Time: 2, Memory: 16, Threads: 2}
+	h, err := HashPassword(pw, WithCost(cost))
+	noErr(t, err, "a whole cost")
+	eq(t, strings.Split(h, "$")[3], "m=16,t=2,p=2", "the cost spent on a hash")
+	cred, err := NewCredential("u", pw, WithCost(cost))
+	noErr(t, err, "a whole cost")
+	eq(t, cred.Cost(), cost, "the cost spent on a credential")
+
+	for field, zeroed := range map[string]Cost{"time": {0, 16, 2}, "memory": {2, 0, 2}, "threads": {2, 16, 0}} {
+		_, err := HashPassword(pw, WithCost(zeroed))
+		errIs(t, err, ErrArgonInvalidParams, "a hash without "+field)
+		isTrue(t, strings.Contains(err.Error(), ": "+field), "the field named: "+err.Error())
+		_, err = NewCredential("u", pw, WithCost(zeroed))
+		errIs(t, err, ErrSCRAMZeroParams, "a credential without "+field)
+		isTrue(t, strings.Contains(err.Error(), ": "+field), "the field named: "+err.Error())
+	}
+}
+
+// A floor is time and memory: lanes change no work, so a cost of fewer lanes
+// is no cheaper
+func TestAtLeastComparesTimeAndMemoryAlone(t *testing.T) {
+	floor := DefaultCost()
+	for _, tc := range []struct {
+		cost Cost
+		want bool
+	}{
+		{floor, true},
+		{Cost{floor.Time, floor.Memory, 1}, true},
+		{Cost{floor.Time + 1, 2 * floor.Memory, 1}, true},
+		{Cost{floor.Time - 1, 2 * floor.Memory, floor.Threads}, false},
+		{Cost{floor.Time + 1, floor.Memory - 1, floor.Threads}, false},
+	} {
+		eq(t, tc.cost.AtLeast(floor), tc.want, fmt.Sprintf("%+v at least the default", tc.cost))
+	}
+}
+
+// A settings file fills a cost under time, memory and threads, in JSON and in
+// TOML alike: under another key a field stays zero, or the default behind it
+func TestCostKeysAreTimeMemoryAndThreads(t *testing.T) {
+	raw, err := json.Marshal(DefaultCost())
+	noErr(t, err, "marshal")
+	eq(t, string(raw), `{"time":3,"memory":65536,"threads":4}`, "the default cost as JSON")
+	typ := reflect.TypeFor[Cost]()
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		eq(t, field.Tag.Get("toml"), field.Tag.Get("json"), field.Name+"'s toml key")
+	}
 }
 
 func TestVerifyPasswordNonStandardDigestLength(t *testing.T) {
@@ -400,6 +455,29 @@ func BenchmarkVerifyPasswordDefault(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+}
+
+// A record's cost is read without running it, so a loader tells one this
+// package will not run, or one under its floor, before a password arrives
+func TestPHCCostReadsARecordWithoutRunningIt(t *testing.T) {
+	steep, err := PHCCost("$argon2id$v=19$m=4194304,t=1000,p=255$" + rawB64(16) + "$" + rawB64(32))
+	noErr(t, err, "the steepest record the parser takes")
+	eq(t, steep, Cost{Time: 1000, Memory: 4194304, Threads: 255}, "its cost")
+	errIs(t, steep.Validate(), ErrPHCCostTooHigh, "a cost VerifyPassword refuses")
+
+	cheap, err := PHCCost(phcFor("testPassword123", make([]byte, 16), DefaultArgonKeyLen))
+	noErr(t, err, "a cheap record")
+	eq(t, cheap, Cost{Time: testArgonTime, Memory: testArgonMemory, Threads: testArgonThreads}, "its cost")
+	noErr(t, cheap.Validate(), "a cost that runs here")
+	isTrue(t, !cheap.AtLeast(DefaultCost()), "a record under the default wants a rehash")
+}
+
+// A record of another algorithm is refused without the field repeated: a
+// loader prints the error, and the field is whatever was put where a hash goes
+func TestAPHCErrorDoesNotRepeatTheAlgorithmField(t *testing.T) {
+	_, err := PHCCost("$hunter2hunter2$v=19$m=8,t=1,p=1$" + rawB64(16) + "$" + rawB64(32))
+	errIs(t, err, ErrPHCInvalidFormat, "another algorithm")
+	isTrue(t, !strings.Contains(err.Error(), "hunter2"), "the error repeats the record: "+err.Error())
 }
 
 func TestVerifyPasswordCostCeiling(t *testing.T) {

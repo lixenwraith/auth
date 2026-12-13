@@ -29,11 +29,18 @@ if err := server.AddCredential(cred); err != nil {
 
 For a service, construct `server` using
 `NewScramServerWithDecoyKey(decoyKey)` and handle its error. Provision and persist
-at least 32 random bytes for this key, separately from credentials. Reuse it across
-restarts and all replicas sharing the credential database. `NewScramServer()`
-remains available for single-instance use, but its random key changes unknown-user
-salts on every restart, which can reveal account existence to repeated probes.
-Always call `server.Stop()` at shutdown.
+at least `MinDecoyKeyLen` (32) random bytes for this key, separately from
+credentials. Reuse it across restarts and all replicas sharing the credential
+database. `NewScramServer()` remains available for single-instance use, but its
+random key changes unknown-user salts on every restart, which can reveal account
+existence to repeated probes. Always call `server.Stop()` at shutdown.
+
+Both constructors take options for one server's limits:
+`WithHandshakeLimit(n)`, 1 to 1,048,576 handshakes in flight in place of 4096,
+and `WithHandshakeTimeout(d)`, over zero and an hour at most in place of 30
+seconds; a client's own exchange keeps 30. A value out of range is
+`ErrSCRAMServerOption`: `NewScramServerWithDecoyKey` returns it, and the server
+`NewScramServer` returns answers every step with it.
 
 The exchange is:
 
@@ -44,15 +51,50 @@ The exchange is:
 5. Client: `VerifyServerFinalMessage(final)` before accepting login or any token
    delivered with it.
 
-Clients reject costs below 64 MiB and 3 iterations by default, preventing a
-hostile server from requesting a cheaply guessable password proof. For a trusted
-deployment with a different profile, pass `WithMinArgonCost(iterations, memoryKiB)`
-to `NewScramClient`. Choose this policy locally; never copy it from a challenge.
-`WithMaxArgonCost(iterations, memoryKiB)` is the ceiling: a challenge past it is
-refused before any derivation. It is the package's execution limits by default,
-which a hostile server may ask in full of every login it is shown; a phone or a
-page wants about twice its floor. Invalid configuration, a ceiling under the
-floor included, is rejected by `StartAuthentication`.
+### The client's bounds
+
+A client holds a challenge to a band before any derivation. Choose it locally;
+never copy it from a challenge.
+
+- The floor is 3 iterations and 64 MiB by default, so a hostile server gets no
+  cheaply guessable password proof. `WithMinArgonCost(iterations, memoryKiB)`
+  sets another for a trusted deployment.
+- The ceiling is twice the floor, in iterations and in memory, so a hostile
+  server spends no more than that on a login it is shown.
+  `WithMaxArgonCost(iterations, memoryKiB)` sets another; the package's
+  execution limits bound it either way.
+- `WithMaxArgonThreads(lanes)` bounds the lanes, 16 by default. Lanes change no
+  work; it is for a host that runs fewer.
+
+A challenge under the floor is `ErrSCRAMParamsTooSmall`, one over the ceiling
+or the package's limits `ErrSCRAMParamsTooLarge`, each saying what was asked and
+the bound it met. Invalid configuration, a ceiling under the floor included, is
+rejected by `StartAuthentication`.
+
+Before v0.8.0 the default ceiling was the package's limits, 16 iterations and
+256 MiB: a client of a server above twice its floor now needs `WithMaxArgonCost`.
+
+### A credential's form
+
+A credential has one form, `Export`'s: the keys `username`, `salt`,
+`argon_time`, `argon_memory`, `argon_threads`, `stored_key` and `server_key`,
+the three byte fields as padded base64.
+
+- `encoding/json` writes the struct in that form and reads it by its own
+  rules: a key in any case, a stray key passed over, base64 with a line break
+  in it taken. A struct decoded so is not a checked one: call `Validate`.
+- `ImportCredential(map)` is the strict reader, of the map a TOML or a JSON
+  decoder made: it validates, and refuses by name a key `Export` does not
+  write (`ErrCredUnknownKey`). A number may be of any integer kind, an
+  integral float or a `json.Number`; one its field cannot hold is
+  `ErrCredOutOfRange`.
+- The struct's `toml` tags name the four scalars alone: the byte fields are
+  base64 text only through `Export` and `ImportCredential`, the way a file
+  goes.
+
+`ValidateUsername(name)` and `a.SameProfile(b)` are the server's own checks of
+a name and of two credentials' shared profile, for a loader to run before a
+server exists.
 
 ### Channel binding
 
@@ -85,9 +127,10 @@ state. Challenges and final messages are single-use; errors consume client state
 for retry. Secret clearing is best effort; Go strings and runtime copies cannot
 be reliably erased.
 
-All credentials in a server must share Argon2 parameters and salt length;
-`AddCredential` returns `ErrSCRAMCredentialProfile` otherwise. Load the full
-credential set before accepting traffic and use identical profiles on replicas.
+All credentials in a server must share Argon2 parameters and salt length: the
+first one added sets that profile for the server's life, and `AddCredential`
+returns `ErrSCRAMCredentialProfile` for another. Load the full credential set
+before accepting traffic and use identical profiles on replicas.
 Unknown users receive stable decoy challenges and fail at the proof step with
 `ErrInvalidCredentials`, as wrong passwords do. This reduces enumeration signals;
 it is not a guarantee against statistical timing analysis. Application responses,
@@ -104,27 +147,45 @@ discards pending handshakes and rejects further authentication.
 ## Password hashing and migration
 
 `HashPassword(password, opts...)` returns an Argon2id PHC record.
-`VerifyPassword(password, phc)` verifies it. New passwords must contain 8–1024
-**bytes**; applications should apply their own password policy. Verification and
-explicit `DeriveCredential` allow older shorter passwords. Defaults are 64 MiB,
-3 iterations, 4 lanes, a random 16-byte salt, and a 32-byte digest. Do not use the
-low-cost test parameters in production.
+`VerifyPassword(password, phc)` verifies it. New passwords must contain
+`MinPasswordLen` to `MaxPasswordLen` (8–1024) **bytes**; applications should
+apply their own password policy. Verification and explicit `DeriveCredential`
+allow older shorter passwords. Defaults are 64 MiB, 3 iterations, 4 lanes, a
+random 16-byte salt, and a 32-byte digest. Do not use the low-cost test
+parameters in production.
 
-`WithTime`, `WithMemory` (KiB), and `WithThreads` configure hashing or
-`NewCredential`; zero options retain defaults. All KDF entry points reject
-invalid or excessive parameters before allocation. Existing short PHC salts of
-8–15 bytes remain verifiable but cannot be migrated to SCRAM; reset/re-enroll
-those credentials with fresh salts.
+`Cost{Time, Memory, Threads}` is a cost as a settings file carries it:
+iterations, KiB and lanes, under the `toml` and `json` keys `time`, `memory` and
+`threads`.
+
+- `DefaultCost()` is the default above. `cred.Cost()` reads a credential's and
+  `PHCCost(phc)` a PHC record's, without running it.
+- `cost.Validate()` reports a cost no KDF entry point runs, naming the field
+  and its limit. Every entry point applies the same check before allocation.
+- `cost.AtLeast(floor)` compares iterations and memory; lanes change no work.
+  No floor is enforced where a credential is made or loaded: a loader that
+  wants one, or the band its dialers accept, asks `AtLeast`.
+- `WithCost(cost)` configures `HashPassword` or `NewCredential` with all three,
+  a zero field an error. `WithTime`, `WithMemory` (KiB) and `WithThreads` set
+  one each and keep the default on zero: a cost read from a file wants
+  `WithCost`.
+
+Existing short PHC salts of 8–15 bytes remain verifiable but cannot be migrated
+to SCRAM; reset/re-enroll those credentials with fresh salts.
 
 `MigrateFromPHC(username, password, phc)` verifies the password and derives a
 SCRAM credential, normally reusing the single KDF result. A non-32-byte PHC
-digest requires a second derivation. After migration, remove the old PHC record
-unless it is still needed by a separate authentication path: its digest is the
-salted password from which both SCRAM keys can be derived.
+digest requires a second derivation. After migration, remove the old PHC record:
+its digest is the salted password from which both SCRAM keys can be derived, so
+a record kept logs in over SCRAM without the password. Where another
+authentication path still needs the record, call `VerifyPassword` and then
+`NewCredential` instead, or `DeriveCredential` under a fresh random salt for a
+password shorter than `MinPasswordLen`: one more derivation.
 
 `ValidatePHCHashFormat` checks syntax, encoding, and structural parameter limits
 without running the KDF. A syntactically valid record may still exceed execution
-limits. PHC and SCRAM base64 fields must be canonical, with no CR/LF.
+limits: `PHCCost` and `Validate` tell. PHC and SCRAM base64 fields must be
+canonical, with no CR/LF.
 
 ## Opaque tokens
 
@@ -140,8 +201,10 @@ characters of unpadded base64url, kept only as their SHA-256.
   subject for `life` on the monotonic clock: `Issue`, `Subject`, `End`,
   `EndSubject`. A full table, or a subject at its share of it, refuses a new
   token rather than end a live one; an unknown, misshapen, ended or expired
-  token names nobody, alike. Every call is O(1): one life makes issue order
-  expiry order, so nothing is swept.
+  token names nobody, alike. One life makes issue order expiry order, so
+  nothing is swept: `Subject` and `End` are O(1), `Issue` is too once it has
+  dropped the expired tokens at the front of the order, and `EndSubject` walks
+  the order until it has found the subject's tokens.
 
 A store that persists tokens keeps `Hash`'s result and applies the same rules
 in its own statements, where alone they can hold:
@@ -203,26 +266,39 @@ keys.
   unknown field, one document), then reads the window, `Leeway` either way.
   Without a `MaxLife` it opens nothing. The caller then checks what the body
   says: its audience, its kind, the key it names.
+- `Leeway` and `MaxLife` count in whole seconds, a fraction dropped: a
+  `MaxLife` under a second opens nothing. `Verifier.Validate()` says so before
+  the first token, and reports a negative `Leeway`, an empty domain or one with
+  a zero byte, no key or more than four, and a key that is not 32 bytes.
+  `Open` and `Verify` refuse such a domain where `Message`, `Sign` and `Seal`
+  panic on it, and `Open` passes over a key of another size.
+- A token verifies over its body's bytes: carry it as received. One `Seal`
+  made survives `json.Marshal` of the token and nothing else: an indenting
+  encoder or a decode of its body changes the bytes, as a re-marshal does to a
+  body signed elsewhere that `encoding/json` would write otherwise (spaces,
+  `<`, `>`, `&`).
 - A verifier tries at most four keys. Through a rotation the new key reaches
   every verifier first, then the signer; the old one goes `MaxLife` and
   `Leeway` later.
 - `Verifier.NewSpent(max)` is the set that lets a token be spent once:
   `Spend(id, body, now)` holds an id until its token can no longer verify, by
   the latest clock it has seen, and refuses a fresh id when full. Call it
-  last, or a refused token is spent.
+  last, or a refused token is spent. Its clock is the latest `now` any call
+  gave it and never runs back: one reading far ahead refuses every token that
+  ends before it.
 
 ## Resource limits
 
 - Password: 1024 bytes at every KDF entry
-- SCRAM username: 1–256 UTF-8 bytes; no control characters, comma, or equals
+- SCRAM username: 1–256 UTF-8 bytes; no control characters, comma, or equals (`ValidateUsername`)
 - Client nonce / combined nonce: 256 / 512 printable ASCII bytes; no comma
 - SCRAM channel binding: 1–64 bytes
 - SCRAM salt / key / proof: 16–64 / 32 / 32 decoded bytes
 - PHC record / salt / digest: 256 encoded / 8–64 / 16–64 decoded bytes
 - Argon2 execution: memory ≤256 MiB, iterations ≤16, lanes ≤16, memory ≥8×lanes KiB
-- SCRAM client minimum: 64 MiB and 3 iterations by default; trusted local policy can override
+- SCRAM client band: from 64 MiB and 3 iterations to twice that by default, 16 lanes; trusted local policy can override
 - Argon2 combined work: memory×iterations ≤786432 KiB-passes (4×default)
-- Pending server handshakes: 4096, with a 30-second timeout; a full table drops its oldest
+- Pending server handshakes: 4096, with a 30-second timeout, unless a server's options set others; a full table drops its oldest
 - Bearer credential (`ParseBearerToken`): 16 KiB
 - Opaque token: 43 characters, 32 bytes of entropy; a table's bounds are its maker's
 - Signed token: a body of 1024 bytes, a signature of 64, 4 keys a verifier

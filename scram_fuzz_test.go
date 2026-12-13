@@ -41,10 +41,10 @@ func FuzzScramClientMessages(f *testing.F) {
 	f.Fuzz(func(t *testing.T, suffix, salt string, iterations, memory uint32, threads uint8, signature string) {
 		// Invalid costs exercise production rejection. Valid costs are restricted
 		// to tiny test profiles so fuzzing cannot multiply expensive KDF work.
-		if checkScramCost(memory, iterations, threads) == nil && (memory > 64 || iterations > 2 || threads > 2) {
+		if checkScramCost(Cost{Time: iterations, Memory: memory, Threads: threads}) == nil && (memory > 64 || iterations > 2 || threads > 2) {
 			return
 		}
-		c := NewScramClient("u", "password123", WithMinArgonCost(1, 8))
+		c := NewScramClient("u", "password123", WithMinArgonCost(1, 8), WithMaxArgonCost(2, 64))
 		first, err := c.StartAuthentication()
 		noErr(t, err, "start")
 		msg := ServerFirstMessage{FullNonce: first.ClientNonce + suffix, Salt: salt, ArgonTime: iterations, ArgonMemory: memory, ArgonThreads: threads}

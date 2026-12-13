@@ -260,6 +260,61 @@ func TestAVerifierTriesItsKeysAndNoOthers(t *testing.T) {
 	}
 }
 
+// A verifier's domain may come from a setting, so one Message would panic on
+// opens and verifies nothing: the mistake is its keeper's to read, not a
+// crash the first token sets off
+func TestOpenAndVerifyRefuseADomainMessagePanicsOn(t *testing.T) {
+	tok := good(t)
+	for _, domain := range []string{"", "a\x00b"} {
+		v := &Verifier{Domain: domain, Keys: verifier.Keys, MaxLife: time.Hour}
+		if err := v.Open(tok, &claim{}, at); !errors.Is(err, ErrKeys) {
+			t.Errorf("Open under the domain %q: %v", domain, err)
+		}
+		if Verify(public(testKey), tok.Sig, domain, tok.Body) {
+			t.Errorf("Verify under the domain %q", domain)
+		}
+	}
+}
+
+// Validate names what Open would meet only at a token: no domain, no key or
+// too many, a key of another size, a window that is negative, too short or
+// not whole seconds
+func TestValidateNamesWhatAVerifierLacks(t *testing.T) {
+	key := public(testKey)
+	least := Verifier{Domain: "test claim", Keys: []ed25519.PublicKey{key}, MaxLife: time.Second}
+	for name, v := range map[string]*Verifier{"the test verifier": verifier, "no leeway and a second of life": &least} {
+		if err := v.Validate(); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	for name, tc := range map[string]struct {
+		change func(*Verifier)
+		want   error
+		field  string
+	}{
+		"no domain":                 {func(v *Verifier) { v.Domain = "" }, ErrKeys, "Domain"},
+		"a zero byte in the domain": {func(v *Verifier) { v.Domain = "a\x00b" }, ErrKeys, "Domain"},
+		"no keys":                   {func(v *Verifier) { v.Keys = nil }, ErrKeys, "Keys holds 0"},
+		"five keys":                 {func(v *Verifier) { v.Keys = []ed25519.PublicKey{key, key, key, key, key} }, ErrKeys, "Keys holds 5"},
+		"a short key":               {func(v *Verifier) { v.Keys = []ed25519.PublicKey{key, key[:31]} }, ErrKeys, "Keys[1]"},
+		"a nil key":                 {func(v *Verifier) { v.Keys = []ed25519.PublicKey{nil} }, ErrKeys, "Keys[0]"},
+		"a negative leeway":         {func(v *Verifier) { v.Leeway = -time.Second }, ErrWindows, "Leeway"},
+		"a fraction of leeway":      {func(v *Verifier) { v.Leeway = 1500 * time.Millisecond }, ErrWindows, "Leeway"},
+		"no longest life":           {func(v *Verifier) { v.MaxLife = 0 }, ErrWindows, "MaxLife"},
+		"a life under a second":     {func(v *Verifier) { v.MaxLife = 999 * time.Millisecond }, ErrWindows, "MaxLife"},
+		"a fraction of life":        {func(v *Verifier) { v.MaxLife = 1500 * time.Millisecond }, ErrWindows, "MaxLife"},
+	} {
+		v := least
+		tc.change(&v)
+		if err := v.Validate(); !errors.Is(err, tc.want) || !strings.Contains(err.Error(), ": "+tc.field) {
+			t.Errorf("%s: %v, want %v naming %s", name, err, tc.want, tc.field)
+		}
+	}
+	if err := (*Verifier)(nil).Validate(); !errors.Is(err, ErrKeys) {
+		t.Errorf("no verifier: %v", err)
+	}
+}
+
 // A token is good from its issue to its expiry, the leeway either way, and
 // only for a life the verifier takes: one from the future is as refused as a
 // stale one, and one that outlives MaxLife whoever signed it
