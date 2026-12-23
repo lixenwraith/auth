@@ -145,7 +145,7 @@ For `limit` and `login`, each threat with what meets it:
   `ErrFailed` for every refused proof.
 - A challenge nobody answers: 30 s, `Abandon`, and a full handshake table
   that drops its oldest without a scan. A hello into 4,096 unanswered
-  handshakes cost 64 µs before v0.7.0 and costs 1.9 µs.
+  handshakes cost 64 µs before v0.7.0, and since then what one into none does.
 - A flood of attempts from one holder of many addresses: the /64 and the
   /48 share.
 - A table grown without bound: `Keys`, failing closed, and a sweep of the

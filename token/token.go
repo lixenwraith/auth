@@ -75,7 +75,7 @@ type Table struct {
 
 	mu    sync.Mutex
 	live  map[[sha256.Size]byte]*session
-	order session // the ring's head, oldest next: one life makes issue order expiry order
+	order *session // the ring's head, oldest next: one life makes issue order expiry order
 	held  map[string]*holder
 }
 
@@ -102,8 +102,8 @@ func NewTable(life time.Duration, max, share int) *Table {
 		share = max
 	}
 	t := &Table{life: life, max: max, share: share, now: time.Now,
-		live: make(map[[sha256.Size]byte]*session), held: make(map[string]*holder)}
-	t.order.prev, t.order.next = &t.order, &t.order
+		live: make(map[[sha256.Size]byte]*session), order: new(session), held: make(map[string]*holder)}
+	t.order.prev, t.order.next = t.order, t.order
 	return t
 }
 
@@ -114,7 +114,7 @@ func (t *Table) Issue(subject string) (string, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
-	for s := t.order.next; s != &t.order && !now.Before(s.until); s = s.next {
+	for s := t.order.next; s != t.order && !now.Before(s.until); s = s.next {
 		t.drop(s)
 	}
 	h := t.held[subject]
@@ -126,7 +126,7 @@ func (t *Table) Issue(subject string) (string, bool) {
 		t.held[subject] = h
 	}
 	h.n++
-	s := &session{sum: sum, who: h, until: now.Add(t.life), prev: t.order.prev, next: &t.order}
+	s := &session{sum: sum, who: h, until: now.Add(t.life), prev: t.order.prev, next: t.order}
 	s.prev.next, s.next.prev = s, s
 	t.live[sum] = s
 	return token, true
@@ -176,7 +176,7 @@ func (t *Table) EndSubject(subject string) int {
 		return 0
 	}
 	n := h.n
-	for s := t.order.next; s != &t.order && h.n > 0; s = s.next {
+	for s := t.order.next; s != t.order && h.n > 0; s = s.next {
 		if s.who == h {
 			t.drop(s)
 		}

@@ -30,7 +30,11 @@ What earlier agents learned that neither the rules nor the documents state.
   check it. A record's or a credential's bytes depend on every line of it:
   `FuzzIDKey` for a minute is the gate of a change there, and `-tags purego`
   runs the Go kernel alone.
-- A `KDF` holds its memory weakly, so a test that looks at `kept` calls
-  `noCollection` first, or a collection between two lines takes it.
+- A `KDF` holds idle memory weakly, so a test that looks at `idle` calls
+  `noCollection` first, or a collection between two lines takes it. The length of
+  `idle` is safe to read: it counts the memories left, collected or not.
+- `apart` in `internal/argon2` is why no copy of H0 or the key outlives a run. A
+  `clear` in its place misses the copies the compiler makes: an inlined
+  `blake2b.Sum512` keeps its result in the caller's frame.
 - A benchmark that reads one token over and over trains the branch predictor on
   it: a scan of 340 ns showed as 90. Read many in turn.

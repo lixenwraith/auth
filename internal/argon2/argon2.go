@@ -9,6 +9,7 @@ package argon2
 import (
 	"encoding/binary"
 	"math/bits"
+	"runtime"
 	"sync"
 
 	"golang.org/x/crypto/blake2b"
@@ -21,54 +22,74 @@ const (
 	variant = 2 // Argon2id
 	slices  = 4 // of a pass, after each of which the lanes wait for one another
 	words   = 128
+
+	// page is the blocks from one lane's scratch to the next: closer, a core's
+	// prefetcher takes the lines another is writing, at a sixth of the time
+	page = 4
 )
 
 // Block is what Argon2 counts its memory in, 1 KiB
 type Block [words]uint64
 
-// Blocks is how many blocks a derivation of this cost fills
+// Blocks is how many blocks a derivation of this cost takes: what it fills and,
+// for each lane, a page to work in
 func Blocks(memory uint32, threads uint8) int {
 	unit := slices * uint32(threads)
-	return int(max(memory/unit*unit, 2*unit))
+	return int(max(memory/unit*unit, 2*unit) + page*uint32(threads))
 }
 
-// derivation is one run: its blocks, as lanes of size blocks each, and its passes
+// derivation is one run: the blocks it fills, as lanes of size blocks each, the
+// lanes' scratch, and its passes
 type derivation struct {
-	blocks              []Block
+	blocks, scratch     []Block
 	passes, lanes, size uint32
+}
+
+func newDerivation(blocks []Block, time, memory uint32, threads uint8) *derivation {
+	n := Blocks(memory, threads)
+	filled := n - page*int(threads)
+	return &derivation{
+		blocks: blocks[:filled], scratch: blocks[filled:n],
+		passes: time, lanes: uint32(threads), size: uint32(filled) / uint32(threads),
+	}
 }
 
 // IDKey derives a key of 1 to 64 bytes in blocks, at least Blocks of them and
 // all zero. They are zero again when it returns: whoever reads what a run left
 // there has the key, or checks a guess at the password for next to nothing.
-func IDKey(blocks []Block, password string, salt []byte, time, memory uint32, threads uint8, keyLen uint32) []byte {
-	blocks = blocks[:Blocks(memory, threads)]
-	d := derivation{blocks: blocks, passes: time, lanes: uint32(threads), size: uint32(len(blocks)) / uint32(threads)}
-	defer d.each(func(lane uint32) { clear(d.lane(lane)) })
+func IDKey(blocks []Block, password string, salt []byte, time, memory uint32, threads uint8, keyLen uint32) (key []byte) {
+	d := newDerivation(blocks, time, memory, threads)
+	defer d.each(d.wipe)
 
-	// H0 covers the cost, the password and the salt. The two zero lengths that
-	// end it are the secret and the associated data, which no caller has.
-	var buf [1200]byte
-	in := buf[:0]
-	for _, v := range [...]uint32{d.lanes, keyLen, memory, time, Version, variant, uint32(len(password))} {
-		in = binary.LittleEndian.AppendUint32(in, v)
-	}
-	in = binary.LittleEndian.AppendUint32(append(in, password...), uint32(len(salt)))
-	in = append(append(in, salt...), make([]byte, 8)...)
-	h0 := blake2b.Sum512(in)
-	clear(in)
-	for lane := range d.lanes {
-		seed(&d.lane(lane)[0], &h0, 0, lane)
-		seed(&d.lane(lane)[1], &h0, 1, lane)
-	}
-	clear(h0[:])
-
+	apart(func() { d.start(password, salt, memory, keyLen) })
 	for pass := range time {
 		for slice := range uint32(slices) {
 			d.each(func(lane uint32) { d.segment(pass, slice, lane) })
 		}
 	}
-	return d.key(keyLen)
+	apart(func() { key = d.key(keyLen) })
+	return key
+}
+
+// apart runs f on a stretch of stack it wipes after, as f's values pass there in
+// copies that have no name to clear. It wipes before too: that grows the stack,
+// where growing under f would leave the old one behind with a copy. A collection
+// that shrinks it meanwhile still does.
+//
+//go:noinline
+func apart(f func()) {
+	wipeStack()
+	defer wipeStack()
+	f()
+}
+
+// wipeStack clears more of the stack below its caller than f reaches
+//
+//go:noinline
+func wipeStack() {
+	var below [8 << 10]byte
+	clear(below[:])
+	runtime.KeepAlive(&below)
 }
 
 // each runs f for every lane at once, the last on this goroutine, and waits
@@ -83,6 +104,42 @@ func (d *derivation) each(f func(lane uint32)) {
 
 func (d *derivation) lane(lane uint32) []Block {
 	return d.blocks[lane*d.size:][:d.size]
+}
+
+// wipe zeroes a lane in parts of 256 KiB, with a call between them: one clear of
+// it all could not be interrupted, and would hold a collection up for as long.
+// Its scratch goes too: G run back from what is there gives the last block.
+func (d *derivation) wipe(lane uint32) {
+	d.scratch[page*lane] = Block{}
+	for left := d.lane(lane); len(left) > 0; {
+		n := min(len(left), 256)
+		wipePart(left[:n])
+		left = left[n:]
+	}
+}
+
+//go:noinline
+func wipePart(part []Block) { clear(part) }
+
+// start fills the first two blocks of every lane from H0
+func (d *derivation) start(password string, salt []byte, memory, keyLen uint32) {
+	h0 := d.h0(password, salt, memory, keyLen)
+	for lane := range d.lanes {
+		seed(&d.lane(lane)[0], &h0, 0, lane)
+		seed(&d.lane(lane)[1], &h0, 1, lane)
+	}
+}
+
+// h0 covers the cost, the password and the salt. The two zero lengths that end
+// its input are the secret and the associated data, which no caller has.
+func (d *derivation) h0(password string, salt []byte, memory, keyLen uint32) [blake2b.Size]byte {
+	var buf [1200]byte
+	in := buf[:0]
+	for _, v := range [...]uint32{d.lanes, keyLen, memory, d.passes, Version, variant, uint32(len(password))} {
+		in = binary.LittleEndian.AppendUint32(in, v)
+	}
+	in = binary.LittleEndian.AppendUint32(append(in, password...), uint32(len(salt)))
+	return blake2b.Sum512(append(append(in, salt...), make([]byte, 8)...))
 }
 
 // seed is a lane's first or second block: H0 and the block's place, hashed out
@@ -106,13 +163,12 @@ func seed(b *Block, h0 *[blake2b.Size]byte, column, lane uint32) {
 	for j := range 4 {
 		b[words-4+j] = binary.LittleEndian.Uint64(digest[32+8*j:])
 	}
-	clear(in[:])
-	clear(digest[:])
 }
 
 // segment fills one lane's part of a slice
 func (d *derivation) segment(pass, slice, lane uint32) {
-	var addresses, zero, scratch Block
+	var addresses, zero Block
+	scratch := &d.scratch[page*lane]
 	input := Block{uint64(pass), uint64(lane), uint64(slice), uint64(len(d.blocks)), uint64(d.passes), variant}
 	// what makes it Argon2id: no reference depends on the data in the first
 	// half of the first pass, and every later one does
@@ -131,12 +187,12 @@ func (d *derivation) segment(pass, slice, lane uint32) {
 				var once Block
 				input[6]++
 				addresses = Block{}
-				fill(&once, &input, &zero, &scratch)
-				fill(&addresses, &once, &zero, &scratch)
+				fill(&once, &input, &zero, scratch)
+				fill(&addresses, &once, &zero, scratch)
 			}
 			random = addresses[i%words]
 		}
-		fill(&own[at], prev, d.reference(random, pass, slice, lane, i), &scratch)
+		fill(&own[at], prev, d.reference(random, pass, slice, lane, i), scratch)
 	}
 }
 
@@ -176,8 +232,8 @@ func (d *derivation) key(keyLen uint32) []byte {
 		in = binary.LittleEndian.AppendUint64(in, w)
 	}
 	h, _ := blake2b.New(int(keyLen), nil)
+	defer h.Reset() // from what it holds the key is one step
 	h.Write(in)
-	clear(in)
 	return h.Sum(nil)
 }
 
@@ -199,40 +255,51 @@ func fillGo(out, prev, ref, t *Block) {
 	}
 }
 
-// row is a round of BLAKE2b, with mix for its G, over 16 words in a line
+// row is a round of BLAKE2b, its G in two halves, over 16 words in a line
 func row(v *[16]uint64) {
-	v0, v4, v8, v12 := mix(v[0], v[4], v[8], v[12])
-	v1, v5, v9, v13 := mix(v[1], v[5], v[9], v[13])
-	v2, v6, v10, v14 := mix(v[2], v[6], v[10], v[14])
-	v3, v7, v11, v15 := mix(v[3], v[7], v[11], v[15])
-	v[0], v[5], v[10], v[15] = mix(v0, v5, v10, v15)
-	v[1], v[6], v[11], v[12] = mix(v1, v6, v11, v12)
-	v[2], v[7], v[8], v[13] = mix(v2, v7, v8, v13)
-	v[3], v[4], v[9], v[14] = mix(v3, v4, v9, v14)
+	v0, v4, v8, v12 := half(v[0], v[4], v[8], v[12], -32, -24)
+	v0, v4, v8, v12 = half(v0, v4, v8, v12, -16, -63)
+	v1, v5, v9, v13 := half(v[1], v[5], v[9], v[13], -32, -24)
+	v1, v5, v9, v13 = half(v1, v5, v9, v13, -16, -63)
+	v2, v6, v10, v14 := half(v[2], v[6], v[10], v[14], -32, -24)
+	v2, v6, v10, v14 = half(v2, v6, v10, v14, -16, -63)
+	v3, v7, v11, v15 := half(v[3], v[7], v[11], v[15], -32, -24)
+	v3, v7, v11, v15 = half(v3, v7, v11, v15, -16, -63)
+	v0, v5, v10, v15 = half(v0, v5, v10, v15, -32, -24)
+	v[0], v[5], v[10], v[15] = half(v0, v5, v10, v15, -16, -63)
+	v1, v6, v11, v12 = half(v1, v6, v11, v12, -32, -24)
+	v[1], v[6], v[11], v[12] = half(v1, v6, v11, v12, -16, -63)
+	v2, v7, v8, v13 = half(v2, v7, v8, v13, -32, -24)
+	v[2], v[7], v[8], v[13] = half(v2, v7, v8, v13, -16, -63)
+	v3, v4, v9, v14 = half(v3, v4, v9, v14, -32, -24)
+	v[3], v[4], v[9], v[14] = half(v3, v4, v9, v14, -16, -63)
 }
 
 // column is the same round over two words of each of the block's 8 lines
 func column(v *[114]uint64) {
-	v0, v4, v8, v12 := mix(v[0], v[32], v[64], v[96])
-	v1, v5, v9, v13 := mix(v[1], v[33], v[65], v[97])
-	v2, v6, v10, v14 := mix(v[16], v[48], v[80], v[112])
-	v3, v7, v11, v15 := mix(v[17], v[49], v[81], v[113])
-	v[0], v[33], v[80], v[113] = mix(v0, v5, v10, v15)
-	v[1], v[48], v[81], v[96] = mix(v1, v6, v11, v12)
-	v[16], v[49], v[64], v[97] = mix(v2, v7, v8, v13)
-	v[17], v[32], v[65], v[112] = mix(v3, v4, v9, v14)
+	v0, v4, v8, v12 := half(v[0], v[32], v[64], v[96], -32, -24)
+	v0, v4, v8, v12 = half(v0, v4, v8, v12, -16, -63)
+	v1, v5, v9, v13 := half(v[1], v[33], v[65], v[97], -32, -24)
+	v1, v5, v9, v13 = half(v1, v5, v9, v13, -16, -63)
+	v2, v6, v10, v14 := half(v[16], v[48], v[80], v[112], -32, -24)
+	v2, v6, v10, v14 = half(v2, v6, v10, v14, -16, -63)
+	v3, v7, v11, v15 := half(v[17], v[49], v[81], v[113], -32, -24)
+	v3, v7, v11, v15 = half(v3, v7, v11, v15, -16, -63)
+	v0, v5, v10, v15 = half(v0, v5, v10, v15, -32, -24)
+	v[0], v[33], v[80], v[113] = half(v0, v5, v10, v15, -16, -63)
+	v1, v6, v11, v12 = half(v1, v6, v11, v12, -32, -24)
+	v[1], v[48], v[81], v[96] = half(v1, v6, v11, v12, -16, -63)
+	v2, v7, v8, v13 = half(v2, v7, v8, v13, -32, -24)
+	v[16], v[49], v[64], v[97] = half(v2, v7, v8, v13, -16, -63)
+	v3, v4, v9, v14 = half(v3, v4, v9, v14, -32, -24)
+	v[17], v[32], v[65], v[112] = half(v3, v4, v9, v14, -16, -63)
 }
 
-// mix is BLAKE2b's G without a message, each sum with twice the product of its
-// terms' low halves added
-func mix(a, b, c, d uint64) (uint64, uint64, uint64, uint64) {
+// half of BLAKE2b's G without a message, each sum with twice the product of its
+// terms' low halves added. A whole G is past what the compiler inlines.
+func half(a, b, c, d uint64, turnD, turnB int) (uint64, uint64, uint64, uint64) {
 	a += b + 2*uint64(uint32(a))*uint64(uint32(b))
-	d = bits.RotateLeft64(d^a, -32)
+	d = bits.RotateLeft64(d^a, turnD)
 	c += d + 2*uint64(uint32(c))*uint64(uint32(d))
-	b = bits.RotateLeft64(b^c, -24)
-	a += b + 2*uint64(uint32(a))*uint64(uint32(b))
-	d = bits.RotateLeft64(d^a, -16)
-	c += d + 2*uint64(uint32(c))*uint64(uint32(d))
-	b = bits.RotateLeft64(b^c, -63)
-	return a, b, c, d
+	return a, bits.RotateLeft64(b^c, turnB), c, d
 }

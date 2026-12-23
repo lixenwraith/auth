@@ -170,6 +170,36 @@ func TestScramARevocationDuringTheProofWins(t *testing.T) {
 	}
 }
 
+// A handshake is dropped once: its verifier ends one that a revocation dropped
+// while its proof was checked, when its neighbors may be gone or others
+func TestScramAHandshakeIsDroppedOnce(t *testing.T) {
+	s := newTestServer(t)
+	hello := func(nonce string) *handshake {
+		msg, err := s.ProcessClientFirstMessage("u", nonce)
+		noErr(t, err, "hello")
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.handshakes[msg.FullNonce]
+	}
+	hello("a")
+	revoked, after := hello("b"), hello("c")
+	hello("d")
+	s.mu.Lock()
+	s.dropLocked(revoked)
+	s.dropLocked(after)
+	s.dropLocked(revoked)
+	s.mu.Unlock()
+	eq(t, handshakeCount(s), 2, "handshakes left by a second drop")
+}
+
+// A hello makes the decoy salt for a known name too, or its time would tell
+func TestScramAKnownNameCostsItsDecoy(t *testing.T) {
+	s, user, _, _ := setupScram(t)
+	_, err := s.ProcessClientFirstMessage(user, "n")
+	noErr(t, err, "hello")
+	isTrue(t, strings.Contains(string(s.decoyIn), "|"+user+"|"), "the decoy of a known name was made")
+}
+
 func TestScramStableDecoyKey(t *testing.T) {
 	key := bytes.Repeat([]byte{1}, 32)
 	a, err := NewScramServerWithDecoyKey(key)
@@ -332,13 +362,12 @@ func TestScramClientBoundsAChallengesLanes(t *testing.T) {
 	errIs(t, err, ErrSCRAMParamsTooLarge, "a ceiling of no lanes")
 }
 
-// A client derives in the KDF it is given, and nil leaves it its own
-func TestScramClientDerivesInItsKDF(t *testing.T) {
-	noCollection(t)
-	var k KDF
-	c := NewScramClient("u", "password123", WithMinArgonCost(1, 8), WithKDF(&k), WithKDF(nil))
+// A client's derivation is run by the KDF it is given, and nil gives it none
+func TestScramClientDerivesOnItsKDF(t *testing.T) {
+	k := NewKDF(1)
+	c := NewScramClient("u", "password123", WithMinArgonCost(1, 8), WithKDF(k), WithKDF(nil))
 	noErr(t, challengedAt(t, c, Cost{1, 8, 1}), "a challenge")
-	isTrue(t, k.kept.Value() != nil, "the KDF given has derived")
+	eq(t, len(k.idle), 1, "the derivations of the KDF given")
 }
 
 // A login's derivation is the client's alone: at the default cost, 64 MiB, the

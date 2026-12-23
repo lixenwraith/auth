@@ -84,10 +84,21 @@ func clocked(life time.Duration, max, share int) (*Table, *time.Time) {
 
 // ordered counts the tokens in the order, which the table's map holds too
 func ordered(table *Table) (n int) {
-	for s := table.order.next; s != &table.order; s = s.next {
+	for s := table.order.next; s != table.order; s = s.next {
 		n++
 	}
 	return n
+}
+
+// A table may be held by value from its constructor on, as its lock allows
+// until it is used: nothing in it points to where it was made
+func TestATableIsHeldByValue(t *testing.T) {
+	table := *NewTable(time.Hour, 4, 0)
+	token, _ := table.Issue("u")
+	table.Issue("u")
+	if subject, live := table.Subject(token); !live || subject != "u" || ordered(&table) != 2 {
+		t.Fatalf("a table held by value names %q, %v, %d in order", subject, live, ordered(&table))
+	}
 }
 
 // Only a live token names its subject: an unknown, ended or expired one names

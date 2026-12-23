@@ -135,35 +135,67 @@ func WithCost(c Cost) Option {
 	}
 }
 
-// KDF is memory for Argon2id, which its owner keeps between derivations: 64 MiB
-// at the default cost, or as much garbage a password without one. It runs one
-// derivation at a time and the next caller waits, so a server holds as many as
-// it runs at once. Each leaves the memory wiped, and a collection takes it back
-// from an idle KDF. The zero value is ready; a KDF is not copied.
+// KDF runs Argon2id, no more derivations at once than its bound and the next
+// caller waiting, in memory it uses again from one to the next: 64 MiB for each
+// at once at the default cost. The package's functions run on one without a
+// bound, as the zero value is. It is safe for concurrent use and is not copied.
 type KDF struct {
-	mu   sync.Mutex
-	kept weak.Pointer[[]argon2.Block] // all zero between derivations
+	slots chan struct{} // one a derivation; nil for no bound
+	mu    sync.Mutex
+	idle  []weak.Pointer[[]argon2.Block] // all zero, the last used on top
 }
+
+// NewKDF runs at most n derivations at once; it panics without a bound
+func NewKDF(n int) *KDF {
+	if n < 1 {
+		panic("auth: a KDF needs a bound")
+	}
+	return &KDF{slots: make(chan struct{}, n)}
+}
+
+// shared is what the package's functions run on
+var shared KDF
 
 // derive runs a cost its caller has checked
 func (k *KDF) derive(password string, salt []byte, c Cost, keyLen uint32) []byte {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	blocks := k.kept.Value()
-	if n := argon2.Blocks(c.Memory, c.Threads); blocks == nil || len(*blocks) < n {
+	if k.slots != nil {
+		k.slots <- struct{}{}
+		defer func() { <-k.slots }()
+	}
+	n := argon2.Blocks(c.Memory, c.Threads)
+	blocks := k.take(n)
+	if blocks == nil {
 		blocks = new(make([]argon2.Block, n))
 	}
 	key := argon2.IDKey(*blocks, password, salt, c.Time, c.Memory, c.Threads, keyLen)
-	k.kept = weak.Make(blocks)
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.idle = append(k.idle, weak.Make(blocks))
 	return key
+}
+
+// take is an idle derivation's memory, nil where none of n blocks is left. The
+// last used comes first: taken in turn, each would wait long enough to lose its
+// own to the collection that making another's sets off. A smaller one is let go.
+func (k *KDF) take(n int) *[]argon2.Block {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for len(k.idle) > 0 {
+		blocks := k.idle[len(k.idle)-1].Value()
+		k.idle = k.idle[:len(k.idle)-1]
+		if blocks != nil && len(*blocks) >= n {
+			return blocks
+		}
+	}
+	return nil
 }
 
 // HashPassword is the Argon2id PHC record of a new password
 func HashPassword(password string, opts ...Option) (string, error) {
-	return new(KDF).HashPassword(password, opts...)
+	return shared.HashPassword(password, opts...)
 }
 
-// HashPassword is the function of its name in k's memory, as are k's other methods
+// HashPassword is the function of its name run by k, as are k's other methods
 func (k *KDF) HashPassword(password string, opts ...Option) (string, error) {
 	if len(password) < MinPasswordLen {
 		return "", ErrWeakPassword
@@ -197,7 +229,7 @@ func (k *KDF) HashPassword(password string, opts ...Option) (string, error) {
 // VerifyPassword checks a password against a PHC record. It sets no minimum
 // length, so a record made before MinPasswordLen still verifies.
 func VerifyPassword(password, phcHash string) error {
-	return new(KDF).VerifyPassword(password, phcHash)
+	return shared.VerifyPassword(password, phcHash)
 }
 
 func (k *KDF) VerifyPassword(password, phcHash string) error {
@@ -211,7 +243,7 @@ func (k *KDF) VerifyPassword(password, phcHash string) error {
 // MigrateFromPHC verifies the password and makes the SCRAM credential of the
 // record's own salt and cost, reusing its digest where that is 32 bytes
 func MigrateFromPHC(username, password, phcHash string) (*Credential, error) {
-	return new(KDF).MigrateFromPHC(username, password, phcHash)
+	return shared.MigrateFromPHC(username, password, phcHash)
 }
 
 func (k *KDF) MigrateFromPHC(username, password, phcHash string) (*Credential, error) {

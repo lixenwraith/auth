@@ -45,10 +45,22 @@ func setupScram(t *testing.T) (*ScramServer, string, string, *Credential) {
 	return s, username, password, cred
 }
 
+// handshakeCount is how many handshakes the server holds, in its order and in
+// its table alike
 func handshakeCount(s *ScramServer) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.handshakes)
+	n := 0
+	for h := s.order.next; h != s.order; h = h.next {
+		if h.next.prev != h || s.handshakes[h.challenge.FullNonce] != h {
+			panic("the order holds a handshake the table does not, or a link one way")
+		}
+		n++
+	}
+	if n != len(s.handshakes) {
+		panic(fmt.Sprintf("%d handshakes in order, %d in the table", n, len(s.handshakes)))
+	}
+	return n
 }
 
 // startHandshake drives a fresh client to the point where a proof is pending.
@@ -132,7 +144,7 @@ func TestScramUnknownUser(t *testing.T) {
 }
 
 func TestScramDecoySaltIsolation(t *testing.T) {
-	// decoyKey is per-instance: a shared decoy salt would be a global oracle
+	// the decoy key is per-instance: a shared decoy salt would be a global oracle
 	// for account existence across a cluster.
 	a, b := newTestServer(t), newTestServer(t)
 	first, err := a.ProcessClientFirstMessage("ghost", "n1")
@@ -532,6 +544,18 @@ func TestScramNonceUniqueness(t *testing.T) {
 		}
 		seen[msg.FullNonce] = struct{}{}
 	}
+}
+
+// A server may be held by value from its constructor on, as its locks allow
+// until they are used: nothing in it points to where it was made
+func TestScramServerIsHeldByValue(t *testing.T) {
+	s := *NewScramServer()
+	defer s.Stop()
+	for _, nonce := range []string{"a", "b"} {
+		_, err := s.ProcessClientFirstMessage("u", nonce)
+		noErr(t, err, "hello")
+	}
+	eq(t, handshakeCount(&s), 2, "handshakes")
 }
 
 func TestScramStopIdempotent(t *testing.T) {

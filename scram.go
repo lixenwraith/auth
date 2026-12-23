@@ -257,7 +257,7 @@ func checkScramCost(c Cost) error {
 // NewCredential provisions a credential with a fresh random salt and one KDF
 // pass. The same options and password policy as HashPassword apply.
 func NewCredential(username, password string, opts ...Option) (*Credential, error) {
-	return new(KDF).NewCredential(username, password, opts...)
+	return shared.NewCredential(username, password, opts...)
 }
 
 func (k *KDF) NewCredential(username, password string, opts ...Option) (*Credential, error) {
@@ -281,7 +281,7 @@ func (k *KDF) NewCredential(username, password string, opts ...Option) (*Credent
 // DeriveCredential runs the KDF over password under the salt and cost given.
 // It sets no minimum length, so a password older than MinPasswordLen derives.
 func DeriveCredential(username, password string, salt []byte, time, memory uint32, threads uint8) (*Credential, error) {
-	return new(KDF).DeriveCredential(username, password, salt, time, memory, threads)
+	return shared.DeriveCredential(username, password, salt, time, memory, threads)
 }
 
 func (k *KDF) DeriveCredential(username, password string, salt []byte, time, memory uint32, threads uint8) (*Credential, error) {
@@ -324,7 +324,7 @@ var nobody = &Credential{StoredKey: make([]byte, sha256.Size)}
 type ScramServer struct {
 	credentials   map[string]*Credential
 	handshakes    map[string]*handshake
-	order         handshake  // the ring's head, oldest next: one timeout makes creation order expiry order
+	order         *handshake // the ring's head, oldest next: one timeout makes creation order expiry order
 	decoy         hash.Hash  // HMAC under the decoy key, for stable decoy salts
 	decoyIn       []byte     // what it last read
 	decoyOut      []byte     // and what it made of it
@@ -409,11 +409,11 @@ func NewScramServerWithDecoyKey(key []byte, opts ...ScramServerOption) (*ScramSe
 		}
 	}
 	s := &ScramServer{
-		credentials: make(map[string]*Credential), handshakes: make(map[string]*handshake),
+		credentials: make(map[string]*Credential), handshakes: make(map[string]*handshake), order: new(handshake),
 		decoy: hmac.New(sha256.New, key), serverLimits: limits,
 		cleanupTicker: time.NewTicker(ScramCleanupInterval), cleanupStop: make(chan struct{}),
 	}
-	s.order.prev, s.order.next = &s.order, &s.order
+	s.order.prev, s.order.next = s.order, s.order
 	go s.cleanupLoop()
 	return s, nil
 }
@@ -440,7 +440,7 @@ func (s *ScramServer) Stop() {
 		s.mu.Lock()
 		s.refused = ErrSCRAMStopped
 		clear(s.handshakes)
-		s.order.prev, s.order.next = &s.order, &s.order
+		s.order.prev, s.order.next = s.order, s.order
 		clear(s.credentials)
 		s.decoy = nil
 		s.mu.Unlock()
@@ -470,7 +470,7 @@ func (s *ScramServer) cleanupExpiredHandshakes() {
 // leaving any whose proof is being checked to its verifier. Caller holds s.mu.
 func (s *ScramServer) evictExpiredLocked(now time.Time) {
 	cutoff := now.Add(-s.timeout)
-	for h := s.order.next; h != &s.order && h.createdAt.Before(cutoff); h = h.next {
+	for h := s.order.next; h != s.order && h.createdAt.Before(cutoff); h = h.next {
 		if h.verifying.Load() == 0 {
 			s.dropLocked(h)
 		}
@@ -480,7 +480,7 @@ func (s *ScramServer) evictExpiredLocked(now time.Time) {
 // dropOldestLocked makes room in a full table; false when every handshake is
 // being verified. Caller holds s.mu.
 func (s *ScramServer) dropOldestLocked() bool {
-	for h := s.order.next; h != &s.order; h = h.next {
+	for h := s.order.next; h != s.order; h = h.next {
 		if h.verifying.Load() == 0 {
 			s.dropLocked(h)
 			return true
@@ -489,8 +489,12 @@ func (s *ScramServer) dropOldestLocked() bool {
 	return false
 }
 
-// dropLocked leaves h its own links, so a walk goes on from it
+// dropLocked forgets h, once: a verifier drops one that a revocation has dropped
+// already. It leaves h its own links, so a walk goes on from it.
 func (s *ScramServer) dropLocked(h *handshake) {
+	if s.handshakes[h.challenge.FullNonce] != h {
+		return
+	}
 	delete(s.handshakes, h.challenge.FullNonce)
 	h.prev.next, h.next.prev = h.next, h.prev
 }
@@ -538,7 +542,7 @@ func (s *ScramServer) ProcessClientFirstMessage(username, clientNonce string) (S
 			FullNonce: fullNonce, Salt: base64.StdEncoding.EncodeToString(salt),
 			ArgonTime: cost.Time, ArgonMemory: cost.Memory, ArgonThreads: cost.Threads,
 		},
-		prev: s.order.prev, next: &s.order,
+		prev: s.order.prev, next: s.order,
 	}
 	h.prev.next, h.next.prev = h, h
 	s.handshakes[fullNonce] = h
@@ -575,9 +579,7 @@ func (s *ScramServer) ProcessClientFinalMessage(fullNonce, clientProof string, o
 	defer func() {
 		// Keep the claim set until deletion: resetting it first permits replay.
 		s.mu.Lock()
-		if s.handshakes[fullNonce] == state {
-			s.dropLocked(state)
-		}
+		s.dropLocked(state)
 		s.mu.Unlock()
 	}()
 
@@ -743,8 +745,9 @@ func WithMaxArgonThreads(threads uint8) ScramClientOption {
 	}
 }
 
-// WithKDF has the client derive in k's memory: a process of many clients that
-// share one spends one derivation's memory, however many log in at once
+// WithKDF has k run the client's derivation: many clients that share one spend
+// no more memory than its bound, however many log in at once. The wait for its
+// turn counts against ScramHandshakeTimeout.
 func WithKDF(k *KDF) ScramClientOption {
 	return func(c *ScramClient) {
 		if k != nil {
@@ -762,7 +765,7 @@ func NewScramClient(username, password string, opts ...ScramClientOption) *Scram
 		Password: password,
 		floor:    Cost{Time: DefaultArgonTime, Memory: DefaultArgonMemory, Threads: 1},
 		ceiling:  Cost{Threads: MaxVerifyArgonThreads},
-		kdf:      new(KDF),
+		kdf:      &shared,
 	}
 	for _, opt := range opts {
 		if opt != nil {

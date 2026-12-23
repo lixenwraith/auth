@@ -1,10 +1,20 @@
 package argon2
 
 import (
+	"bufio"
 	"bytes"
+	"crypto/rand"
+	"encoding"
+	"encoding/binary"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
 	"testing"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/blake2b"
 )
 
 // Whatever the arguments, the key is the one golang.org/x/crypto/argon2
@@ -37,4 +47,86 @@ func FuzzIDKey(f *testing.F) {
 			t.Fatalf("t=%d m=%d p=%d: written past %d blocks", time, memory, threads, n)
 		}
 	})
+}
+
+// A run leaves nothing in its process that is the key, one hash from it, or a
+// guess at the password checked without the memory. A child derives on a new
+// stack, which has to grow, and holds still while its memory is read.
+func TestARunLeavesNothingOfItsKey(t *testing.T) {
+	const passes, memory, threads, keyLen = 2, 64, 2, 32
+	salt := []byte("somesaltsomesalt")
+	if password, child := os.LookupEnv("ARGON2_TEST_CHILD"); child {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			clear(IDKey(make([]Block, Blocks(memory, threads)), password, salt, passes, memory, threads, keyLen))
+			fmt.Println("derived")
+			io.Copy(io.Discard, os.Stdin)
+		}()
+		<-done
+		return
+	}
+
+	password := rand.Text()
+	d := newDerivation(make([]Block, Blocks(memory, threads)), passes, memory, threads)
+	h0 := d.h0(password, salt, memory, keyLen)
+	d.start(password, salt, memory, keyLen)
+	first, _ := binary.Append(nil, binary.LittleEndian, d.blocks[0][:4])
+	for pass := range d.passes {
+		for slice := range uint32(slices) {
+			d.each(func(lane uint32) { d.segment(pass, slice, lane) })
+		}
+	}
+	key := d.key(keyLen)
+	folded, _ := binary.Append(nil, binary.LittleEndian, d.blocks[len(d.blocks)-1])
+	h, _ := blake2b.New(keyLen, nil)
+	h.Write(append(binary.LittleEndian.AppendUint32(nil, keyLen), folded...))
+	marshaled, _ := h.(encoding.BinaryMarshaler).MarshalBinary()
+	var state []byte
+	for i := range 8 { // its words follow "b2b", big endian
+		state = binary.LittleEndian.AppendUint64(state, binary.BigEndian.Uint64(marshaled[3+8*i:]))
+	}
+
+	child := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$")
+	child.Env = append(os.Environ(), "ARGON2_TEST_CHILD="+password)
+	stdin, _ := child.StdinPipe()
+	stdout, _ := child.StdoutPipe()
+	if err := child.Start(); err != nil {
+		t.Skip(err)
+	}
+	defer child.Wait()
+	defer stdin.Close()
+	if line, err := bufio.NewReader(stdout).ReadString('\n'); line != "derived\n" {
+		t.Fatalf("the child says %q, %v", line, err)
+	}
+	maps, _ := os.ReadFile(fmt.Sprintf("/proc/%d/maps", child.Process.Pid))
+	process, err := os.Open(fmt.Sprintf("/proc/%d/mem", child.Process.Pid))
+	if err != nil {
+		t.Skip(err)
+	}
+	defer process.Close()
+	found := map[string]bool{}
+	for line := range strings.Lines(string(maps)) {
+		var from, to int64
+		var mode string
+		if _, err := fmt.Sscanf(line, "%x-%x %s", &from, &to, &mode); err != nil || !strings.HasPrefix(mode, "rw") || to-from > 128<<20 {
+			continue // the race detector's own maps are terabytes
+		}
+		part := make([]byte, to-from)
+		n, _ := process.ReadAt(part, from)
+		for name, value := range map[string][]byte{
+			"password": []byte(password), "key": key, "H0": h0[:], "first block": first, "last hash's input": folded[:32], "last hash's state": state,
+		} {
+			found[name] = found[name] || bytes.Contains(part[:n], value)
+		}
+	}
+	if !found["password"] {
+		t.Fatal("the child's own password is not found: the search is blind")
+	}
+	delete(found, "password")
+	for name, left := range found {
+		if left {
+			t.Errorf("a run leaves its %s", name)
+		}
+	}
 }

@@ -13,46 +13,54 @@ module costs a hundredth of it.
   allocate a few KiB whatever the cost, which
   `TestALoginCostsTheServerNoDerivation` holds. This is the form for a service
   with many users.
-- **A server that checks passwords itself** derives once a login. `KDF` is the
-  memory it does that in, and how many it holds is how many run at once.
+- **A server that checks passwords itself** derives once a login. It fills the
+  same memory again from one login to the next, and bounds how many it fills at
+  once: with a `KDF`, or around the functions.
 
 ## 2. A password check
 
-`VerifyPassword` 32 times at the default cost, medians of three runs; after is on
-one `KDF` a caller, four at most:
+`VerifyPassword` 32 times at the default cost, medians of three runs, after as
+the function and on `NewKDF(4)`:
 
 ```
-          v0.8.0                         v0.9.0
-at once   wall     CPU      peak RSS     wall    CPU      peak RSS
- 1         84 ms   275 ms    195 MiB     50 ms   178 ms   133 MiB
- 4         97      384       517         53      210      261
-16        185      733     1,607         49      193      261
+          v0.8.0                      the function                NewKDF(4)
+at once   wall    CPU      peak RSS   wall    CPU      peak RSS   wall   CPU      peak RSS
+ 1         87 ms  258 ms    196 MiB    42 ms  146 ms     68 MiB   44 ms  158 ms    68 MiB
+ 4         95     377       518        49     196       261       48     190      261
+16        198     784     1,607       115     456     1,030       45     179      261
 ```
 
-- The functions, which make their memory every time, gain the faster kernel
-  alone: 195 ms of CPU for one at a time, and the memory of v0.8.0.
-- x86 without AVX2 runs the SSSE3 kernel: 209 ms of CPU for one at a time.
-- Other CPUs run the Go kernel, as they ran `x/crypto`'s, and gain the memory.
+- The function's memory is what runs at once and no more: v0.8.0 left each
+  64 MiB as garbage, which arrived faster than it was collected.
+- amd64 without AVX2 runs the SSSE3 kernel: 294 to 181 ms of CPU for one at a
+  time, in a session of its own.
+- Other CPUs run the Go kernel. Against the one `x/crypto` has for them it takes
+  15% fewer instructions a block on arm64 and in WebAssembly, and 5% fewer on
+  32-bit x86 and ARM. On loong64 `x/crypto` has an assembly kernel, auth none.
 
 ## 3. An Argon2id of auth's own
 
-- **`golang.org/x/crypto/argon2` takes no memory from its caller.** It makes the
-  64 MiB on every call, so passwords arriving together leave garbage faster than
-  it is collected: the RSS above. `internal/argon2` is the same algorithm in
-  memory it is lent, and `FuzzIDKey` holds it to `x/crypto`'s keys.
+- **`golang.org/x/crypto/argon2` takes no memory from its caller,** it makes the
+  64 MiB on every call. `internal/argon2` is the same algorithm in memory it is
+  lent, and `FuzzIDKey` holds it to `x/crypto`'s keys.
 - **Three kernels,** AVX2, SSSE3 and Go, one block function in each.
   `TestTheKernelsAgree` holds the first two to the third.
-- **What a derivation leaves is wiped,** the memory in it and H0 with it: from
-  either a guess at the password is checked in microseconds.
-- **A `KDF` holds its memory by a weak pointer** while it is idle. Under load it
-  made memory for 4 to 11 derivations in 100, as pinned memory did, and one
-  collection takes it back once logins stop.
+- **What a run leaves is wiped:** its memory always, and with it the stack H0 and
+  the key pass through, unless a collection moves that stack in the moment they
+  do. `TestARunLeavesNothingOfItsKey` reads a process after a run. The same
+  search of v0.8.0 finds the key, the state of the last hash, and eight digests
+  a guess at the password is checked by in microseconds.
+- **Idle memory is held by weak pointers,** so nothing has to be freed: once
+  logins stop the next collection takes it, as it takes garbage, and the runtime
+  hands its pages back a collection later.
+- **The last used is used first.** Memories taken in turn each wait long enough
+  to lose theirs to the collection that making the next one's sets off: four
+  shared by one login at a time made memory for every one.
 
 Measured and not built:
 
-- Memory pinned in the `KDF`: an idle server keeps it, and `GOGC` lets garbage
-  grow to match.
-- A `sync.Pool`: it kept 288 to 352 MiB through the collection that took all of a
+- Pinned memory: an idle server keeps it, and `GOGC` lets garbage grow to match.
+- A `sync.Pool`: it kept 256 to 320 MiB through a collection that took all of a
   `KDF`'s, and made more than one a caller.
 - Memory outside Go's heap: 293 MiB of peak RSS against 446 at four at once
   among other garbage, but `GOMEMLIMIT` does not count it, and mapped afresh for
@@ -62,13 +70,13 @@ Measured and not built:
 
 ## 4. The SCRAM server's steps
 
-Medians of four runs, one goroutine unless it says otherwise:
+Medians of five to seven runs, one goroutine unless it says otherwise:
 
 ```
                         v0.8.0                 v0.9.0
-a hello                 2.8 µs   1,040 B       1.6 µs     264 B
-a hello, four at once   4.4                    2.0
-a proof                 6.7      2,072         5.4      1,456
+a hello                 3.1 µs   1,040 B       1.6 µs     264 B
+a hello, four at once   4.6                    2.2
+a proof                10.1      2,072         8.2      1,456
 a pending handshake     293 B, 501 unknown     285 B, known or not
 ```
 
@@ -83,23 +91,23 @@ a pending handshake     293 B, 501 unknown     285 B, known or not
 
 ## 5. Tokens and records
 
-Medians, over 1,024 tokens in turn where a token is read:
+Medians of seven runs, over hundreds of tokens in turn where one is read:
 
 ```
-                                    v0.8.0               v0.9.0
-token.Valid                         340 ns               31 ns
-Table.Subject                       690                  400
-a token in a Table                  209 B                177 B
-bearer.Token, the header            360                  136
-ParseBearerToken, 300 characters    585                  216
-a PHC record read                   3,060   15 allocs    740   4 allocs
-ImportCredential                    1,530    6           860   4
-signed.Open, four keys              280 µs   1,465 B     280 µs   1,042 B
+                                    v0.8.0                v0.9.0
+token.Valid                           350 ns              48 ns
+Table.Subject                         970                530
+a token in a Table                    209 B              177 B
+bearer.Token, the header              740 ns             140 ns
+ParseBearerToken, 300 characters    2,460                250
+a PHC record read                   2,720   15 allocs    760   4 allocs
+ImportCredential                    1,620    6           880   4
+signed.Open, four keys              1,487 B            1,058 B
 ```
 
-- **An alphabet is a table of 256 marks.** Ranges compared in turn send a random
-  token's characters every way, and the CPU guesses half of them wrong.
+- **An alphabet is a table of 256 marks.** Ranges compared in turn are branches,
+  and a random token's characters give a CPU nothing to predict them by.
 - **`Table` and `ScramServer` link their entries themselves,** in place of a
   `container/list` element beside each.
-- `signed.Open` builds its message once for all keys. The signature checks are
-  its cost, and they are the standard library's.
+- `signed.Open` builds its message once for all keys, and takes the time it did:
+  that is the signature checks, 280 µs here and the standard library's.

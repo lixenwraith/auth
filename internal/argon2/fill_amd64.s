@@ -25,7 +25,7 @@ GLOBL ror16<>(SB), RODATA|NOPTR, $16
 	VPADDQ   Y8, x0, x0; \
 	VPADDQ   Y9, x1, x1
 
-// MIX is mix over the four columns that rows a, b, c and d make
+// MIX is both halves of G over the four columns that rows a, b, c and d make
 #define MIX(a0, a1, b0, b1, c0, c1, d0, d1) \
 	SUM(a0, a1, b0, b1); \
 	VPXOR   a0, d0, d0; \
