@@ -768,6 +768,126 @@ func TestCredentialJSONIsTheExportForm(t *testing.T) {
 	}
 }
 
+// CredentialText is the table Export writes, field by field under its keys, so
+// any decoder that reads text and whole numbers fills it; what it holds is
+// checked as ImportCredential checks a map
+func TestCredentialTextIsTheExportForm(t *testing.T) {
+	cred := testCredential(t, "u", "SecurePassword123")
+	form, typ := cred.Export(), reflect.TypeFor[CredentialText]()
+	var text CredentialText
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		eq(t, field.Tag.Get("toml"), field.Tag.Get("json"), field.Name+"'s toml key")
+		value, ok := form[field.Tag.Get("toml")]
+		isTrue(t, ok, field.Name+" is a key of Export's")
+		reflect.ValueOf(&text).Elem().Field(i).Set(reflect.ValueOf(value)) // panics on another type
+	}
+	eq(t, typ.NumField(), len(form), "keys")
+	read, err := text.Credential()
+	noErr(t, err, "Credential")
+	isTrue(t, reflect.DeepEqual(read, cred), "the text reads as the credential")
+
+	for name, c := range map[string]struct {
+		change func(*CredentialText)
+		want   error
+	}{
+		"nothing":            {func(c *CredentialText) { *c = CredentialText{} }, ErrSCRAMInvalidUsername},
+		"no salt":            {func(c *CredentialText) { c.Salt = "" }, ErrSCRAMSaltTooShort},
+		"a salt of no text":  {func(c *CredentialText) { c.Salt = "?" }, ErrCredInvalidSalt},
+		"a salt too long":    {func(c *CredentialText) { c.Salt = strings.Repeat("AAAA", 22) }, ErrCredInvalidSalt},
+		"a line break":       {func(c *CredentialText) { c.Salt += "\n" }, ErrCredInvalidSalt},
+		"no cost":            {func(c *CredentialText) { c.ArgonTime = 0 }, ErrSCRAMZeroParams},
+		"no stored key":      {func(c *CredentialText) { c.StoredKey = "" }, ErrCredInvalidStoredKey},
+		"another stored key": {func(c *CredentialText) { c.StoredKey = "?" }, ErrCredInvalidStoredKey},
+		"no server key":      {func(c *CredentialText) { c.ServerKey = "" }, ErrCredInvalidServerKey},
+		"another server key": {func(c *CredentialText) { c.ServerKey = "?" }, ErrCredInvalidServerKey},
+	} {
+		changed := text
+		c.change(&changed)
+		_, err := changed.Credential()
+		errIs(t, err, c.want, name)
+	}
+}
+
+// A credential the server has already changes nothing when it is added, so a
+// caller adds what its store holds at every login and ends nobody's; one that
+// differs in any byte replaces it and ends the user's pending handshakes
+func TestAddingTheSameCredentialEndsNothing(t *testing.T) {
+	s, cred := newTestServer(t), testCredential(t, "u", "SecurePassword123")
+	noErr(t, s.AddCredential(cred), "AddCredential")
+	pending := func() string {
+		challenge, err := s.ProcessClientFirstMessage("u", "n")
+		noErr(t, err, "hello")
+		return challenge.FullNonce
+	}
+	nonce := pending()
+	noErr(t, s.AddCredential(cred), "again")
+	eq(t, s.HandshakeUser(nonce), "u", "the pending handshake's user")
+	for name, change := range map[string]func(*Credential){
+		"salt":       func(c *Credential) { c.Salt = make([]byte, len(c.Salt)) },
+		"stored key": func(c *Credential) { c.StoredKey = make([]byte, len(c.StoredKey)) },
+		"server key": func(c *Credential) { c.ServerKey = make([]byte, len(c.ServerKey)) },
+	} {
+		noErr(t, s.AddCredential(cred), "restore")
+		nonce, other := pending(), *cred
+		change(&other)
+		noErr(t, s.AddCredential(&other), "another "+name)
+		eq(t, s.HandshakeUser(nonce), "", "a handshake pending under another "+name)
+	}
+}
+
+// HandshakeUser names whom a pending handshake was opened for, known or not, and
+// nobody once it has ended
+func TestAHandshakeNamesItsUserWhileItIsPending(t *testing.T) {
+	s := newTestServer(t)
+	challenge, err := s.ProcessClientFirstMessage("nobody", "n")
+	noErr(t, err, "hello")
+	eq(t, s.HandshakeUser(challenge.FullNonce), "nobody", "pending")
+	eq(t, s.HandshakeUser("another"), "", "no handshake's nonce")
+	s.Abandon(challenge.FullNonce)
+	eq(t, s.HandshakeUser(challenge.FullNonce), "", "abandoned")
+}
+
+// WithProfile has a server without a credential show an unknown name the cost its
+// users will have, and refuse a first credential of any other
+func TestAProfileHoldsBeforeTheFirstCredential(t *testing.T) {
+	cost := Cost{Time: testArgonTime, Memory: testArgonMemory, Threads: testArgonThreads}
+	s := NewScramServer(WithProfile(cost))
+	defer s.Stop()
+	shown := func() Cost {
+		c, err := s.ProcessClientFirstMessage("nobody", "n")
+		noErr(t, err, "hello")
+		return Cost{Time: c.ArgonTime, Memory: c.ArgonMemory, Threads: c.ArgonThreads}
+	}
+	eq(t, shown(), cost, "an unknown name's cost")
+	cred := testCredential(t, "u", "SecurePassword123")
+	for name, change := range map[string]func(*Credential){
+		"cost": func(c *Credential) { c.ArgonTime++ },
+		"salt": func(c *Credential) { c.Salt = make([]byte, len(c.Salt)+1) },
+	} {
+		other := *cred
+		change(&other)
+		errIs(t, s.AddCredential(&other), ErrSCRAMCredentialProfile, "a first credential of another "+name)
+	}
+	noErr(t, s.AddCredential(cred), "one of the profile")
+	eq(t, shown(), cost, "an unknown name's cost beside it")
+	_, err := NewScramServerWithDecoyKey(make([]byte, MinDecoyKeyLen), WithProfile(Cost{}))
+	errIs(t, err, ErrSCRAMServerOption, "no cost")
+	errIs(t, err, ErrSCRAMZeroParams, "no cost, its reason")
+}
+
+// Removing a name that has no credential ends no handshake: it is answered as
+// an unknown name's always is, and nothing is searched for one
+func TestRemovingAnUnknownNameEndsNothing(t *testing.T) {
+	s := newTestServer(t)
+	noErr(t, s.AddCredential(testCredential(t, "u", "SecurePassword123")), "AddCredential")
+	challenge, err := s.ProcessClientFirstMessage("nobody", "n")
+	noErr(t, err, "hello")
+	s.RemoveCredential("nobody")
+	_, err = s.ProcessClientFinalMessage(challenge.FullNonce, base64.StdEncoding.EncodeToString(make([]byte, 32)))
+	errIs(t, err, ErrInvalidCredentials, "the unknown name's proof")
+}
+
 // A key Export does not write is refused by name, one name and the same each
 // time, before anything is called missing: a misspelled key is the fault. The
 // name is cut at 64 runes: where a peer wrote the map, the length is its choice.
@@ -885,6 +1005,7 @@ func TestScramConcurrentMixedTraffic(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
+	wg.Go(func() { s.HandshakeUser("n") }) // beside every write of the handshakes
 	for _, cred := range creds {
 		wg.Add(1)
 		go func() {

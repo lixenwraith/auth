@@ -56,6 +56,45 @@ type Credential struct {
 	ServerKey    []byte `toml:"-" json:"server_key"`
 }
 
+// CredentialText is Export's form as a struct, the bytes as base64 text: what a
+// TOML or a JSON decoder fills from a file's table or a body. Credential checks
+// it; a stray key, or a field left out, is the decoder's to refuse by name.
+type CredentialText struct {
+	Username     string `toml:"username" json:"username"`
+	Salt         string `toml:"salt" json:"salt"`
+	ArgonTime    uint32 `toml:"argon_time" json:"argon_time"`
+	ArgonMemory  uint32 `toml:"argon_memory" json:"argon_memory"`
+	ArgonThreads uint8  `toml:"argon_threads" json:"argon_threads"`
+	StoredKey    string `toml:"stored_key" json:"stored_key"`
+	ServerKey    string `toml:"server_key" json:"server_key"`
+}
+
+// Credential reads the text and validates what it holds, by ImportCredential's
+// rules: its base64 is canonical, with no line break
+func (t CredentialText) Credential() (*Credential, error) {
+	salt, err := decodeBase64(t.Salt, paddedBase64, MaxArgonSaltLen)
+	if err != nil {
+		return nil, ErrCredInvalidSalt
+	}
+	storedKey, err := decodeBase64(t.StoredKey, paddedBase64, sha256.Size)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCredInvalidStoredKey, err)
+	}
+	serverKey, err := decodeBase64(t.ServerKey, paddedBase64, sha256.Size)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrCredInvalidServerKey, err)
+	}
+	c := &Credential{
+		Username: t.Username, Salt: salt,
+		ArgonTime: t.ArgonTime, ArgonMemory: t.ArgonMemory, ArgonThreads: t.ArgonThreads,
+		StoredKey: storedKey, ServerKey: serverKey,
+	}
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
 // Cost is the Argon2id cost the credential was derived at
 func (c *Credential) Cost() Cost {
 	return Cost{Time: c.ArgonTime, Memory: c.ArgonMemory, Threads: c.ArgonThreads}
@@ -102,13 +141,9 @@ func ImportCredential(data map[string]any) (*Credential, error) {
 		return nil, ErrCredMissingUsername
 	}
 
-	saltStr, ok := data["salt"].(string)
+	salt, ok := data["salt"].(string)
 	if !ok {
 		return nil, ErrCredMissingSalt
-	}
-	salt, err := decodeBase64(saltStr, paddedBase64, MaxArgonSaltLen)
-	if err != nil {
-		return nil, ErrCredInvalidSalt
 	}
 
 	getNumber := func(key string, bits int, missing error) (uint64, error) {
@@ -135,33 +170,19 @@ func ImportCredential(data map[string]any) (*Credential, error) {
 		return nil, err
 	}
 
-	storedKeyStr, ok := data["stored_key"].(string)
+	storedKey, ok := data["stored_key"].(string)
 	if !ok {
 		return nil, ErrCredMissingStoredKey
 	}
-	storedKey, err := decodeBase64(storedKeyStr, paddedBase64, sha256.Size)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCredInvalidStoredKey, err)
-	}
-
-	serverKeyStr, ok := data["server_key"].(string)
+	serverKey, ok := data["server_key"].(string)
 	if !ok {
 		return nil, ErrCredMissingServerKey
 	}
-	serverKey, err := decodeBase64(serverKeyStr, paddedBase64, sha256.Size)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrCredInvalidServerKey, err)
-	}
-
-	c := &Credential{
+	return CredentialText{
 		Username: username, Salt: salt,
 		ArgonTime: uint32(t), ArgonMemory: uint32(m), ArgonThreads: uint8(p),
 		StoredKey: storedKey, ServerKey: serverKey,
-	}
-	if err := c.Validate(); err != nil {
-		return nil, err
-	}
-	return c, nil
+	}.Credential()
 }
 
 // credentialNumber reads a field of bits bits from a number of any integer
@@ -341,6 +362,7 @@ type ScramServer struct {
 type serverLimits struct {
 	limit   int           // handshakes in flight
 	timeout time.Duration // of one handshake
+	profile Credential    // the credentials', where one is given
 }
 
 // ScramServerOption sets one server's limit in place of the package's. A
@@ -379,6 +401,20 @@ func WithHandshakeTimeout(d time.Duration) ScramServerOption {
 	}
 }
 
+// WithProfile holds every credential to a cost and a salt of DefaultArgonSaltLen,
+// and shows an unknown name that cost from the first hello on. Without it the
+// first credential added sets both: until then an unknown name is shown
+// DefaultCost, which tells it from the first user where that is another cost.
+func WithProfile(c Cost) ScramServerOption {
+	return func(l *serverLimits) error {
+		if err := checkScramCost(c); err != nil {
+			return fmt.Errorf("%w: %w", ErrSCRAMServerOption, err)
+		}
+		l.profile = profileOf(c, DefaultArgonSaltLen)
+		return nil
+	}
+}
+
 // NewScramServer uses a random per-instance decoy key. For restarts or replicas,
 // use NewScramServerWithDecoyKey with a stable, shared, secret key.
 func NewScramServer(opts ...ScramServerOption) *ScramServer {
@@ -410,7 +446,7 @@ func NewScramServerWithDecoyKey(key []byte, opts ...ScramServerOption) (*ScramSe
 	}
 	s := &ScramServer{
 		credentials: make(map[string]*Credential), handshakes: make(map[string]*handshake), order: new(handshake),
-		decoy: hmac.New(sha256.New, key), serverLimits: limits,
+		decoy: hmac.New(sha256.New, key), decoyTemplate: limits.profile, serverLimits: limits,
 		cleanupTicker: time.NewTicker(ScramCleanupInterval), cleanupStop: make(chan struct{}),
 	}
 	s.order.prev, s.order.next = s.order, s.order
@@ -432,6 +468,20 @@ func (s *ScramServer) decoySaltLocked(username string) []byte {
 		s.decoyOut = s.decoy.Sum(s.decoyOut)
 	}
 	return s.decoyOut[:n]
+}
+
+// HandshakeTimeout is how long this server gives a client for its proof
+func (s *ScramServer) HandshakeTimeout() time.Duration { return s.timeout }
+
+// HandshakeUser is the username a pending handshake was opened for, empty for a
+// nonce that names none. It is what a hello claimed, and proves nothing.
+func (s *ScramServer) HandshakeUser(fullNonce string) string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if h := s.handshakes[fullNonce]; h != nil {
+		return h.username
+	}
+	return ""
 }
 
 // Stop discards credentials and handshakes and refuses further authentication
@@ -633,34 +683,41 @@ func (s *ScramServer) ProcessClientFinalMessage(fullNonce, clientProof string, o
 }
 
 // AddCredential validates and copies a credential. Replacing one invalidates
-// that user's pending handshakes. The caller may reuse its slices after return.
-// The first one sets the profile every later one shares, for the server's life.
+// that user's pending handshakes, and one the server has already changes nothing.
+// The caller may reuse its slices after return. Every one shares the profile
+// WithProfile gave, or else the first one's, for the server's life.
 func (s *ScramServer) AddCredential(cred *Credential) error {
 	if err := cred.Validate(); err != nil {
 		return err
 	}
-	copy := *cred
-	copy.Salt = append([]byte(nil), cred.Salt...)
-	copy.StoredKey = append([]byte(nil), cred.StoredKey...)
-	copy.ServerKey = append([]byte(nil), cred.ServerKey...)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.refused != nil {
 		return s.refused
 	}
 	t := &s.decoyTemplate
-	if t.ArgonTime != 0 && !t.SameProfile(&copy) {
+	if t.ArgonTime != 0 && !t.SameProfile(cred) {
 		return ErrSCRAMCredentialProfile
 	}
+	if held := s.credentials[cred.Username]; held != nil && bytes.Equal(held.Salt, cred.Salt) &&
+		hmac.Equal(held.StoredKey, cred.StoredKey) && hmac.Equal(held.ServerKey, cred.ServerKey) {
+		return nil
+	}
+	copy := *cred
+	copy.Salt = append([]byte(nil), cred.Salt...)
+	copy.StoredKey = append([]byte(nil), cred.StoredKey...)
+	copy.ServerKey = append([]byte(nil), cred.ServerKey...)
 	s.invalidateHandshakesLocked(copy.Username)
 	s.credentials[copy.Username] = &copy
 	if t.ArgonTime == 0 {
-		s.decoyTemplate = Credential{
-			Salt: make([]byte, len(copy.Salt)), ArgonTime: copy.ArgonTime,
-			ArgonMemory: copy.ArgonMemory, ArgonThreads: copy.ArgonThreads,
-		}
+		s.decoyTemplate = profileOf(copy.Cost(), len(copy.Salt))
 	}
 	return nil
+}
+
+// profileOf is a credential of a cost and a salt length alone
+func profileOf(c Cost, saltLen int) Credential {
+	return Credential{Salt: make([]byte, saltLen), ArgonTime: c.Time, ArgonMemory: c.Memory, ArgonThreads: c.Threads}
 }
 
 // Abandon frees a handshake whose client went away after the challenge, so an
@@ -676,9 +733,13 @@ func (s *ScramServer) Abandon(fullNonce string) {
 
 // RemoveCredential revokes future authentication and all pending handshakes.
 // Already issued application sessions/tokens must be revoked by the application.
+// A username without a credential costs a lookup: its handshakes prove nothing.
 func (s *ScramServer) RemoveCredential(username string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.credentials[username] == nil {
+		return
+	}
 	delete(s.credentials, username)
 	s.invalidateHandshakesLocked(username)
 }

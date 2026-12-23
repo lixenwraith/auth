@@ -11,9 +11,10 @@ this file holds for auth.
 # auth
 
 Small, independent authentication components: Argon2id password hashing and
-Argon2-SCRAM in the root package, and in subpackages opaque tokens (`token`),
-Ed25519 signed statements (`signed`) and the reader of a request's token
-(`bearer`). [doc/design-v0.7.0.md](doc/design-v0.7.0.md) is the working design,
+Argon2-SCRAM in the root package, and in subpackages a per-client limit
+(`limit`), a server's side of a login under it (`login`), opaque tokens
+(`token`), Ed25519 signed statements (`signed`) and the reader of a request's
+token (`bearer`). [doc/design-v0.7.0.md](doc/design-v0.7.0.md) is the working design,
 [doc/performance.md](doc/performance.md) says what each path costs, and
 [doc/todo.md](doc/todo.md) what is owed.
 
