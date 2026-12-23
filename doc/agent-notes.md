@@ -32,3 +32,5 @@ What earlier agents learned that neither the rules nor the documents state.
   runs the Go kernel alone.
 - A `KDF` holds its memory weakly, so a test that looks at `kept` calls
   `noCollection` first, or a collection between two lines takes it.
+- A benchmark that reads one token over and over trains the branch predictor on
+  it: a scan of 340 ns showed as 90. Read many in turn.

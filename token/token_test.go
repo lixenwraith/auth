@@ -82,6 +82,14 @@ func clocked(life time.Duration, max, share int) (*Table, *time.Time) {
 	return table, &now
 }
 
+// ordered counts the tokens in the order, which the table's map holds too
+func ordered(table *Table) (n int) {
+	for s := table.order.next; s != &table.order; s = s.next {
+		n++
+	}
+	return n
+}
+
 // Only a live token names its subject: an unknown, ended or expired one names
 // nobody, alike, and an expired one leaves the table
 func TestOnlyALiveTokenNamesItsSubject(t *testing.T) {
@@ -102,7 +110,7 @@ func TestOnlyALiveTokenNamesItsSubject(t *testing.T) {
 			t.Errorf("%s token names %q, %v", name, subject, live)
 		}
 	}
-	if subject, live := table.Subject(fresh); !live || subject != "edge-03" || len(table.live) != 1 || len(table.held) != 1 || table.order.Len() != 1 {
+	if subject, live := table.Subject(fresh); !live || subject != "edge-03" || len(table.live) != 1 || len(table.held) != 1 || ordered(table) != 1 {
 		t.Fatalf("after expiry: %q, %v, %d tokens, %d subjects", subject, live, len(table.live), len(table.held))
 	}
 }
@@ -127,7 +135,7 @@ func TestATokenEndsAtItsLife(t *testing.T) {
 func TestExpiryIsOnTheMonotonicClock(t *testing.T) {
 	table := NewTable(time.Hour, 4, 0)
 	table.Issue("u")
-	if until := table.order.Front().Value.(*session).until; !strings.Contains(until.String(), " m=") {
+	if until := table.order.next.until; !strings.Contains(until.String(), " m=") {
 		t.Fatalf("a token ends at %v, a wall clock time", until)
 	}
 }
@@ -139,7 +147,7 @@ func TestAnIssueReadsTheFrontOfTheOrderAlone(t *testing.T) {
 	table, now := clocked(time.Minute, 2, 0)
 	table.Issue("a")
 	table.Issue("b")
-	table.order.Back().Value.(*session).until = now.Add(-time.Second)
+	table.order.prev.until = now.Add(-time.Second)
 	if _, ok := table.Issue("c"); ok || len(table.live) != 2 {
 		t.Fatalf("an issue looked past a live front: %d tokens", len(table.live))
 	}
@@ -246,8 +254,8 @@ func TestTableIsSafeAcrossGoroutines(t *testing.T) {
 	for range 8 {
 		total += <-done
 	}
-	if len(table.live) != total || table.order.Len() != total {
-		t.Fatalf("%d tokens held, %d live, %d in order", total, len(table.live), table.order.Len())
+	if len(table.live) != total || ordered(table) != total {
+		t.Fatalf("%d tokens held, %d live, %d in order", total, len(table.live), ordered(table))
 	}
 }
 

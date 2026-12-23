@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"weak"
@@ -301,21 +302,24 @@ func parsePHC(phcHash string) (*phcResult, error) {
 		return nil, fmt.Errorf("%w: unsupported algorithm, expected argon2id", ErrPHCInvalidFormat)
 	}
 
-	var version int
-	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || parts[2] != fmt.Sprintf("v=%d", version) {
+	version, ok := phcNumber(parts[2], "v=", 32)
+	if !ok {
 		return nil, fmt.Errorf("%w: invalid version format", ErrPHCInvalidFormat)
 	}
 	if version != argon2.Version {
 		return nil, fmt.Errorf("%w: unsupported version %d, expected %d", ErrPHCInvalidFormat, version, argon2.Version)
 	}
 
-	var memory, time uint32
-	var threads uint8
-	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &time, &threads); err != nil || parts[3] != fmt.Sprintf("m=%d,t=%d,p=%d", memory, time, threads) {
+	m, rest, _ := strings.Cut(parts[3], ",")
+	t, p, _ := strings.Cut(rest, ",")
+	memory, mOK := phcNumber(m, "m=", 32)
+	time, tOK := phcNumber(t, "t=", 32)
+	threads, pOK := phcNumber(p, "p=", 8)
+	if !mOK || !tOK || !pOK {
 		return nil, fmt.Errorf("%w: failed to parse parameters", ErrPHCInvalidFormat)
 	}
 
-	if time == 0 || threads == 0 || memory < 8*uint32(threads) {
+	if time == 0 || threads == 0 || memory < 8*threads {
 		return nil, fmt.Errorf("%w: invalid Argon2 parameters", ErrPHCInvalidFormat)
 	}
 	if memory > 4*1024*1024 {
@@ -343,10 +347,18 @@ func parsePHC(phcHash string) (*phcResult, error) {
 	return &phcResult{
 		expectedHash: hash,
 		salt:         salt,
-		time:         time,
-		memory:       memory,
-		threads:      threads,
+		time:         uint32(time),
+		memory:       uint32(memory),
+		threads:      uint8(threads),
 	}, nil
+}
+
+// phcNumber reads the number behind name in the one spelling a record has for
+// it, without a sign or a leading zero
+func phcNumber(field, name string, bits int) (uint64, bool) {
+	digits, named := strings.CutPrefix(field, name)
+	n, err := strconv.ParseUint(digits, 10, bits)
+	return n, named && err == nil && (digits[0] != '0' || digits == "0")
 }
 
 // verifyPHC validates format, bounds the password, runs the KDF once, and

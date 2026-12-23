@@ -80,3 +80,26 @@ a pending handshake     293 B, 501 unknown     285 B, known or not
 - What is left is SHA-256 and the system's random source. `crypto/hmac` keys
   itself anew for a proof in five allocations: an HMAC of auth's own would save
   them, and is not worth owning.
+
+## 5. Tokens and records
+
+Medians, over 1,024 tokens in turn where a token is read:
+
+```
+                                    v0.8.0               v0.9.0
+token.Valid                         340 ns               31 ns
+Table.Subject                       690                  400
+a token in a Table                  209 B                177 B
+bearer.Token, the header            360                  136
+ParseBearerToken, 300 characters    585                  216
+a PHC record read                   3,060   15 allocs    740   4 allocs
+ImportCredential                    1,530    6           860   4
+signed.Open, four keys              280 µs   1,465 B     280 µs   1,042 B
+```
+
+- **An alphabet is a table of 256 marks.** Ranges compared in turn send a random
+  token's characters every way, and the CPU guesses half of them wrong.
+- **`Table` and `ScramServer` link their entries themselves,** in place of a
+  `container/list` element beside each.
+- `signed.Open` builds its message once for all keys. The signature checks are
+  its cost, and they are the standard library's.

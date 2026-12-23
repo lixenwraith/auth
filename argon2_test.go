@@ -233,12 +233,16 @@ func TestValidatePHCHashFormat(t *testing.T) {
 
 		{"version empty", build("argon2id", "", params, okSalt, okDigest), ErrPHCInvalidFormat},
 		{"version malformed", build("argon2id", "version=19", params, okSalt, okDigest), ErrPHCInvalidFormat},
+		{"version unnamed", build("argon2id", "19", params, okSalt, okDigest), ErrPHCInvalidFormat},
 		{"version leading zero", build("argon2id", "v=019", params, okSalt, okDigest), ErrPHCInvalidFormat},
 		{"version negative", build("argon2id", "v=-19", params, okSalt, okDigest), ErrPHCInvalidFormat},
 		{"version too low", build("argon2id", "v=18", params, okSalt, okDigest), ErrPHCInvalidFormat},
 		{"version too high", build("argon2id", "v=20", params, okSalt, okDigest), ErrPHCInvalidFormat},
 
 		{"parameters empty", std("", okSalt, okDigest), ErrPHCInvalidFormat},
+		{"memory unnamed", std("65536,t=3,p=4", okSalt, okDigest), ErrPHCInvalidFormat},
+		{"time unnamed", std("m=65536,3,p=4", okSalt, okDigest), ErrPHCInvalidFormat},
+		{"threads unnamed", std("m=65536,t=3,4", okSalt, okDigest), ErrPHCInvalidFormat},
 		{"parameters reordered", std("t=3,m=65536,p=4", okSalt, okDigest), ErrPHCInvalidFormat},
 		{"parameters spaced", std("m=65536, t=3, p=4", okSalt, okDigest), ErrPHCInvalidFormat},
 		{"parameters trailing", std("m=65536,t=3,p=4,x=1", okSalt, okDigest), ErrPHCInvalidFormat},
