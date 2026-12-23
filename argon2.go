@@ -6,9 +6,13 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"weak"
 
-	"golang.org/x/crypto/argon2"
+	"github.com/lixenwraith/auth/internal/argon2"
 )
 
 // Default Argon2id parameters
@@ -132,8 +136,71 @@ func WithCost(c Cost) Option {
 	}
 }
 
+// KDF runs Argon2id, no more derivations at once than its bound and the next
+// caller waiting, in memory it uses again from one to the next: 64 MiB for each
+// at once at the default cost. The package's functions run on one without a
+// bound, as the zero value is. It is safe for concurrent use and is not copied.
+type KDF struct {
+	slots chan struct{} // one a derivation; nil for no bound
+	mu    sync.Mutex
+	idle  []weak.Pointer[[]argon2.Block] // all zero, and a collection's to take
+}
+
+// NewKDF runs at most n derivations at once; it panics without a bound
+func NewKDF(n int) *KDF {
+	if n < 1 {
+		panic("auth: a KDF needs a bound")
+	}
+	return &KDF{slots: make(chan struct{}, n)}
+}
+
+// shared is what the package's functions run on
+var shared KDF
+
+// derive runs a cost its caller has checked
+func (k *KDF) derive(password string, salt []byte, c Cost, keyLen uint32) []byte {
+	if k.slots != nil {
+		k.slots <- struct{}{}
+		defer func() { <-k.slots }()
+	}
+	var blocks *[]argon2.Block
+	key := argon2.IDKey(password, salt, c.Time, c.Memory, c.Threads, keyLen, func(n int) []argon2.Block {
+		if blocks = k.take(n); blocks == nil {
+			blocks = new(make([]argon2.Block, n))
+		}
+		return *blocks
+	})
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.idle = append(k.idle, weak.Make(blocks))
+	return key
+}
+
+// take is idle memory of n blocks, nil for none. Memory of another size is left
+// to its own cost: a cheap derivation would hold what a costly one had.
+func (k *KDF) take(n int) *[]argon2.Block {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for i, kept := range slices.Backward(k.idle) {
+		blocks := kept.Value()
+		if blocks != nil && len(*blocks) != n {
+			continue
+		}
+		k.idle = slices.Delete(k.idle, i, i+1)
+		if blocks != nil {
+			return blocks
+		}
+	}
+	return nil
+}
+
 // HashPassword is the Argon2id PHC record of a new password
 func HashPassword(password string, opts ...Option) (string, error) {
+	return shared.HashPassword(password, opts...)
+}
+
+// HashPassword is the function of its name run by k, as are k's other methods
+func (k *KDF) HashPassword(password string, opts ...Option) (string, error) {
 	if len(password) < MinPasswordLen {
 		return "", ErrWeakPassword
 	}
@@ -154,7 +221,7 @@ func HashPassword(password string, opts ...Option) (string, error) {
 	salt := make([]byte, params.saltLen)
 	rand.Read(salt)
 
-	hash := argon2.IDKey([]byte(password), salt, params.Time, params.Memory, params.Threads, params.keyLen)
+	hash := k.derive(password, salt, params.Cost, params.keyLen)
 	defer clear(hash)
 
 	saltB64 := base64.RawStdEncoding.EncodeToString(salt)
@@ -166,7 +233,11 @@ func HashPassword(password string, opts ...Option) (string, error) {
 // VerifyPassword checks a password against a PHC record. It sets no minimum
 // length, so a record made before MinPasswordLen still verifies.
 func VerifyPassword(password, phcHash string) error {
-	r, err := verifyPHC(password, phcHash)
+	return shared.VerifyPassword(password, phcHash)
+}
+
+func (k *KDF) VerifyPassword(password, phcHash string) error {
+	r, err := k.verifyPHC(password, phcHash)
 	if r != nil {
 		clear(r.derived)
 	}
@@ -176,10 +247,14 @@ func VerifyPassword(password, phcHash string) error {
 // MigrateFromPHC verifies the password and makes the SCRAM credential of the
 // record's own salt and cost, reusing its digest where that is 32 bytes
 func MigrateFromPHC(username, password, phcHash string) (*Credential, error) {
+	return shared.MigrateFromPHC(username, password, phcHash)
+}
+
+func (k *KDF) MigrateFromPHC(username, password, phcHash string) (*Credential, error) {
 	if err := ValidateUsername(username); err != nil {
 		return nil, err
 	}
-	r, err := verifyPHC(password, phcHash)
+	r, err := k.verifyPHC(password, phcHash)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +266,7 @@ func MigrateFromPHC(username, password, phcHash string) (*Credential, error) {
 		return credentialFromSaltedPassword(username, r.derived, r.salt, r.time, r.memory, r.threads), nil
 	}
 	// Non-standard digest length: derive at the required key length.
-	return DeriveCredential(username, password, r.salt, r.time, r.memory, r.threads)
+	return k.DeriveCredential(username, password, r.salt, r.time, r.memory, r.threads)
 }
 
 // key derivation split from the KDF so callers holding a salted
@@ -263,21 +338,24 @@ func parsePHC(phcHash string) (*phcResult, error) {
 		return nil, fmt.Errorf("%w: unsupported algorithm, expected argon2id", ErrPHCInvalidFormat)
 	}
 
-	var version int
-	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || parts[2] != fmt.Sprintf("v=%d", version) {
+	version, ok := phcNumber(parts[2], "v=", 32)
+	if !ok {
 		return nil, fmt.Errorf("%w: invalid version format", ErrPHCInvalidFormat)
 	}
 	if version != argon2.Version {
 		return nil, fmt.Errorf("%w: unsupported version %d, expected %d", ErrPHCInvalidFormat, version, argon2.Version)
 	}
 
-	var memory, time uint32
-	var threads uint8
-	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &time, &threads); err != nil || parts[3] != fmt.Sprintf("m=%d,t=%d,p=%d", memory, time, threads) {
+	m, rest, _ := strings.Cut(parts[3], ",")
+	t, p, _ := strings.Cut(rest, ",")
+	memory, mOK := phcNumber(m, "m=", 32)
+	time, tOK := phcNumber(t, "t=", 32)
+	threads, pOK := phcNumber(p, "p=", 8)
+	if !mOK || !tOK || !pOK {
 		return nil, fmt.Errorf("%w: failed to parse parameters", ErrPHCInvalidFormat)
 	}
 
-	if time == 0 || threads == 0 || memory < 8*uint32(threads) {
+	if time == 0 || threads == 0 || memory < 8*threads {
 		return nil, fmt.Errorf("%w: invalid Argon2 parameters", ErrPHCInvalidFormat)
 	}
 	if memory > 4*1024*1024 {
@@ -286,7 +364,7 @@ func parsePHC(phcHash string) (*phcResult, error) {
 	if time > 1000 {
 		return nil, fmt.Errorf("%w: time parameter exceeds maximum (1000)", ErrPHCInvalidFormat)
 	}
-	salt, err := decodeBase64(parts[4], base64.RawStdEncoding, MaxArgonSaltLen)
+	salt, err := decodeBase64(parts[4], phcBase64, MaxArgonSaltLen)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPHCInvalidSalt, err)
 	}
@@ -294,7 +372,7 @@ func parsePHC(phcHash string) (*phcResult, error) {
 		return nil, fmt.Errorf("%w: salt too short (%d bytes)", ErrPHCInvalidSalt, len(salt))
 	}
 
-	hash, err := decodeBase64(parts[5], base64.RawStdEncoding, MaxArgonKeyLen)
+	hash, err := decodeBase64(parts[5], phcBase64, MaxArgonKeyLen)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPHCInvalidHash, err)
 	}
@@ -305,15 +383,23 @@ func parsePHC(phcHash string) (*phcResult, error) {
 	return &phcResult{
 		expectedHash: hash,
 		salt:         salt,
-		time:         time,
-		memory:       memory,
-		threads:      threads,
+		time:         uint32(time),
+		memory:       uint32(memory),
+		threads:      uint8(threads),
 	}, nil
+}
+
+// phcNumber reads the number behind name in the one spelling a record has for
+// it, without a sign or a leading zero
+func phcNumber(field, name string, bits int) (uint64, bool) {
+	digits, named := strings.CutPrefix(field, name)
+	n, err := strconv.ParseUint(digits, 10, bits)
+	return n, named && err == nil && (digits[0] != '0' || digits == "0")
 }
 
 // verifyPHC validates format, bounds the password, runs the KDF once, and
 // constant-time compares against the encoded digest.
-func verifyPHC(password, phcHash string) (*phcResult, error) {
+func (k *KDF) verifyPHC(password, phcHash string) (*phcResult, error) {
 	if len(password) > MaxPasswordLen {
 		return nil, ErrPasswordTooLong
 	}
@@ -328,7 +414,7 @@ func verifyPHC(password, phcHash string) (*phcResult, error) {
 		return nil, err
 	}
 
-	r.derived = argon2.IDKey([]byte(password), r.salt, r.time, r.memory, r.threads, uint32(len(r.expectedHash)))
+	r.derived = k.derive(password, r.salt, r.cost(), uint32(len(r.expectedHash)))
 	if subtle.ConstantTimeCompare(r.derived, r.expectedHash) != 1 {
 		clear(r.derived)
 		return nil, ErrInvalidCredentials

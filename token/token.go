@@ -5,7 +5,6 @@
 package token
 
 import (
-	"container/list"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -19,6 +18,20 @@ const (
 	Len   = 43
 )
 
+// inside marks base64url's alphabet and last the part of it that ends a token:
+// two bits of the last character are past the 32 bytes, and zero
+var (
+	inside = marked("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+	last   = marked("AEIMQUYcgkosw048")
+)
+
+func marked(chars string) (set [256]bool) {
+	for _, c := range []byte(chars) {
+		set[c] = true
+	}
+	return set
+}
+
 // New is a fresh token and the hash a store keeps of it, never the token
 func New() (token string, sum [sha256.Size]byte) {
 	var raw [Bytes]byte
@@ -28,35 +41,17 @@ func New() (token string, sum [sha256.Size]byte) {
 	return string(text[:]), sha256.Sum256(text[:])
 }
 
-// Valid reports a string New can return: Len characters of the alphabet, the
-// last one of the sixteen that end 32 bytes
+// Valid reports a string New can return
 func Valid(token string) bool {
 	if len(token) != Len {
 		return false
 	}
 	for i := range Len - 1 {
-		if sextet(token[i]) < 0 {
+		if !inside[token[i]] {
 			return false
 		}
 	}
-	last := sextet(token[Len-1])
-	return last >= 0 && last&3 == 0
-}
-
-func sextet(c byte) int {
-	switch {
-	case c >= 'A' && c <= 'Z':
-		return int(c - 'A')
-	case c >= 'a' && c <= 'z':
-		return int(c-'a') + 26
-	case c >= '0' && c <= '9':
-		return int(c-'0') + 52
-	case c == '-':
-		return 62
-	case c == '_':
-		return 63
-	}
-	return -1
+	return last[token[Len-1]]
 }
 
 // Hash is what a store looks a presented token up by. A string of any other
@@ -79,15 +74,16 @@ type Table struct {
 	now        func() time.Time
 
 	mu    sync.Mutex
-	live  map[[sha256.Size]byte]*list.Element
-	order *list.List // oldest first: one life makes issue order expiry order
+	live  map[[sha256.Size]byte]*session
+	order *session // the ring's head, oldest next: one life makes issue order expiry order
 	held  map[string]*holder
 }
 
 type session struct {
-	sum   [sha256.Size]byte
-	who   *holder
-	until time.Time
+	sum        [sha256.Size]byte
+	who        *holder
+	until      time.Time
+	prev, next *session // in Table.order
 }
 
 // holder is one subject's name, kept once, and the tokens it holds
@@ -105,8 +101,10 @@ func NewTable(life time.Duration, max, share int) *Table {
 	if share <= 0 || share > max {
 		share = max
 	}
-	return &Table{life: life, max: max, share: share, now: time.Now,
-		live: make(map[[sha256.Size]byte]*list.Element), order: list.New(), held: make(map[string]*holder)}
+	t := &Table{life: life, max: max, share: share, now: time.Now,
+		live: make(map[[sha256.Size]byte]*session), order: new(session), held: make(map[string]*holder)}
+	t.order.prev, t.order.next = t.order, t.order
+	return t
 }
 
 // Issue opens a token for subject, or reports false while the table, or the
@@ -116,8 +114,8 @@ func (t *Table) Issue(subject string) (string, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
-	for e := t.order.Front(); e != nil && !now.Before(e.Value.(*session).until); e = t.order.Front() {
-		t.drop(e)
+	for s := t.order.next; s != t.order && !now.Before(s.until); s = s.next {
+		t.drop(s)
 	}
 	h := t.held[subject]
 	if len(t.live) >= t.max || h != nil && h.n >= t.share {
@@ -128,7 +126,9 @@ func (t *Table) Issue(subject string) (string, bool) {
 		t.held[subject] = h
 	}
 	h.n++
-	t.live[sum] = t.order.PushBack(&session{sum, h, now.Add(t.life)})
+	s := &session{sum: sum, who: h, until: now.Add(t.life), prev: t.order.prev, next: t.order}
+	s.prev.next, s.next.prev = s, s
+	t.live[sum] = s
 	return token, true
 }
 
@@ -141,13 +141,12 @@ func (t *Table) Subject(token string) (string, bool) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	e := t.live[sum]
-	if e == nil {
+	s := t.live[sum]
+	if s == nil {
 		return "", false
 	}
-	s := e.Value.(*session)
 	if !t.now().Before(s.until) {
-		t.drop(e)
+		t.drop(s)
 		return "", false
 	}
 	return s.who.subject, true
@@ -161,11 +160,11 @@ func (t *Table) End(token string) bool {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	e := t.live[sum]
-	if e != nil {
-		t.drop(e)
+	s := t.live[sum]
+	if s != nil {
+		t.drop(s)
 	}
-	return e != nil
+	return s != nil
 }
 
 // EndSubject closes every token of subject and returns how many it held
@@ -177,18 +176,17 @@ func (t *Table) EndSubject(subject string) int {
 		return 0
 	}
 	n := h.n
-	for e := t.order.Front(); e != nil && h.n > 0; {
-		next := e.Next()
-		if e.Value.(*session).who == h {
-			t.drop(e)
+	for s := t.order.next; s != t.order && h.n > 0; s = s.next {
+		if s.who == h {
+			t.drop(s)
 		}
-		e = next
 	}
 	return n
 }
 
-func (t *Table) drop(e *list.Element) {
-	s := t.order.Remove(e).(*session)
+// drop leaves s its own links, so a walk goes on from it
+func (t *Table) drop(s *session) {
+	s.prev.next, s.next.prev = s.next, s.prev
 	delete(t.live, s.sum)
 	if s.who.n--; s.who.n == 0 {
 		delete(t.held, s.who.subject)

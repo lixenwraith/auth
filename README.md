@@ -187,6 +187,38 @@ without running the KDF. A syntactically valid record may still exceed execution
 limits: `PHCCost` and `Validate` tell. PHC and SCRAM base64 fields must be
 canonical, with no CR/LF.
 
+### A derivation's memory
+
+A derivation fills 64 MiB at the default cost. Under SCRAM the client fills them
+and the server none: a service with many users is better off with it than with
+checking passwords itself.
+
+Where a process derives, it uses the memory again from one derivation to the
+next, so it holds 64 MiB for each one that ran at once since the last garbage
+collection, which takes back what is idle. A derivation leaves its memory wiped.
+
+The functions set no bound on how many run at once, and a hundred logins
+arriving together would fill 6 GiB. A server puts one of its own around them, with
+a timeout for who waits, or derives on a `KDF`:
+
+```go
+kdf := auth.NewKDF(4) // four at once, in 256 MiB, however many wait
+err := kdf.VerifyPassword(password, phc)
+```
+
+- A `KDF` has `HashPassword`, `VerifyPassword`, `MigrateFromPHC`,
+  `NewCredential` and `DeriveCredential`, each the function of its name. It is
+  safe for concurrent use, so a process holds one; a caller past its bound waits,
+  for as long as it takes.
+- `WithKDF(kdf)` has it run a `ScramClient`'s derivation, for a process of many
+  clients. The wait counts against the exchange's 30 seconds.
+- Each cost uses memory of its own size again. While records of two costs are
+  checked, both costs' memory can be held until a collection.
+- Memory in use is live heap, and the default `GOGC` lets garbage grow to match
+  it: where that is too much, set `GOMEMLIMIT`.
+
+[doc/performance.md](doc/performance.md) says what each path costs.
+
 ## Opaque tokens
 
 `token` makes and checks opaque bearer tokens: 32 bytes of `crypto/rand` as 43
@@ -305,7 +337,7 @@ keys.
 
 These are per-operation ceilings, not aggregate memory/CPU quotas. Set transport
 body/frame limits **before decoding**, use connection/request deadlines, rate
-limit by peer/account, and bound concurrent KDF calls for your available RAM.
+limit by peer/account, and bound concurrent derivations for your available RAM.
 The server proof path only hashes/HMACs; registration, migration, password checks,
 and SCRAM clients run Argon2. Apply limits to all of those routes. Username and
 password normalization is application policy and must be identical at both ends.
@@ -321,6 +353,7 @@ go test -run '^$' -bench . -benchmem ./...
 for target in FuzzParsePHC FuzzVerifyPassword FuzzImportCredential FuzzParseBearerToken FuzzScramServerMessages FuzzScramClientMessages; do
     GOMAXPROCS=2 go test -run '^$' -fuzz "^${target}$" -fuzztime=60s -parallel=2
 done
+GOMAXPROCS=2 go test -run '^$' -fuzz '^FuzzIDKey$' -fuzztime=60s -parallel=2 ./internal/argon2
 go test -run '^$' -fuzz '^FuzzValid$' -fuzztime=60s ./token
 go test -run '^$' -fuzz '^FuzzToken$' -fuzztime=60s ./bearer
 for target in FuzzOpen FuzzMessage FuzzFresh; do

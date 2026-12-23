@@ -2,10 +2,12 @@ package auth
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -148,6 +150,54 @@ func TestScramRegistrationRevocationAndStop(t *testing.T) {
 	_, err = s.ProcessClientFinalMessage(final.FullNonce, final.ClientProof)
 	errIs(t, err, ErrSCRAMStopped, "final after stop")
 	errIs(t, s.AddCredential(cred), ErrSCRAMStopped, "register after stop")
+}
+
+// A proof fails that was right when it was claimed if its credential is gone or
+// another by the time it has checked: the server reads its credentials again
+func TestScramARevocationDuringTheProofWins(t *testing.T) {
+	s, user, pw, cred := setupScram(t)
+	for name, revoke := range map[string]func(){
+		"removed":  func() { delete(s.credentials, user) },
+		"replaced": func() { again := *s.credentials[user]; s.credentials[user] = &again },
+	} {
+		noErr(t, s.AddCredential(cred), "AddCredential")
+		final := startHandshake(t, s, user, pw)
+		s.mu.Lock()
+		revoke() // the table alone: a claimed handshake is out of a revocation's reach
+		s.mu.Unlock()
+		_, err := s.ProcessClientFinalMessage(final.FullNonce, final.ClientProof)
+		errIs(t, err, ErrInvalidCredentials, name)
+	}
+}
+
+// A handshake is dropped once: its verifier ends one that a revocation dropped
+// while its proof was checked, when its neighbors may be gone or others
+func TestScramAHandshakeIsDroppedOnce(t *testing.T) {
+	s := newTestServer(t)
+	hello := func(nonce string) *handshake {
+		msg, err := s.ProcessClientFirstMessage("u", nonce)
+		noErr(t, err, "hello")
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.handshakes[msg.FullNonce]
+	}
+	hello("a")
+	revoked, after := hello("b"), hello("c")
+	hello("d")
+	s.mu.Lock()
+	s.dropLocked(revoked)
+	s.dropLocked(after)
+	s.dropLocked(revoked)
+	s.mu.Unlock()
+	eq(t, handshakeCount(s), 2, "handshakes left by a second drop")
+}
+
+// A hello makes the decoy salt for a known name too, or its time would tell
+func TestScramAKnownNameCostsItsDecoy(t *testing.T) {
+	s, user, _, _ := setupScram(t)
+	_, err := s.ProcessClientFirstMessage(user, "n")
+	noErr(t, err, "hello")
+	isTrue(t, strings.Contains(string(s.decoyIn), "|"+user+"|"), "the decoy of a known name was made")
 }
 
 func TestScramStableDecoyKey(t *testing.T) {
@@ -312,6 +362,31 @@ func TestScramClientBoundsAChallengesLanes(t *testing.T) {
 	errIs(t, err, ErrSCRAMParamsTooLarge, "a ceiling of no lanes")
 }
 
+// A login's derivation is the client's alone: at the default cost, 64 MiB, the
+// server's two steps allocate a few KiB, so logins at once cost it no more
+func TestALoginCostsTheServerNoDerivation(t *testing.T) {
+	s := newTestServer(t)
+	noErr(t, s.AddCredential(&Credential{
+		Username: "u", Salt: make([]byte, DefaultArgonSaltLen),
+		ArgonTime: DefaultArgonTime, ArgonMemory: DefaultArgonMemory, ArgonThreads: DefaultArgonThreads,
+		StoredKey: make([]byte, 32), ServerKey: make([]byte, 32),
+	}), "AddCredential")
+	proof := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const logins = 100
+	for range logins {
+		challenge, err := s.ProcessClientFirstMessage("u", "nonce")
+		noErr(t, err, "hello")
+		_, err = s.ProcessClientFinalMessage(challenge.FullNonce, proof)
+		errIs(t, err, ErrInvalidCredentials, "proof")
+	}
+	runtime.ReadMemStats(&after)
+	if each := (after.TotalAlloc - before.TotalAlloc) / logins; each > 8<<10 {
+		t.Fatalf("a login allocates %d bytes on the server", each)
+	}
+}
+
 // A hello reads the front of the handshake order and no further: the oldest
 // is there, so a full table costs it no scan. A handshake aged out of its
 // place, behind a live one, is therefore left for the front to reach.
@@ -322,7 +397,7 @@ func TestAHelloReadsTheFrontOfTheOrderAlone(t *testing.T) {
 		noErr(t, err, "hello")
 	}
 	s.mu.Lock()
-	s.order.Back().Value.(*handshake).createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
+	s.order.prev.createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
 	s.mu.Unlock()
 	_, err := s.ProcessClientFirstMessage("u", "n3")
 	noErr(t, err, "hello")

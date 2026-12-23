@@ -45,10 +45,22 @@ func setupScram(t *testing.T) (*ScramServer, string, string, *Credential) {
 	return s, username, password, cred
 }
 
+// handshakeCount is how many handshakes the server holds, in its order and in
+// its table alike
 func handshakeCount(s *ScramServer) int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.handshakes)
+	n := 0
+	for h := s.order.next; h != s.order; h = h.next {
+		if h.next.prev != h || s.handshakes[h.challenge.FullNonce] != h {
+			panic("the order holds a handshake the table does not, or a link one way")
+		}
+		n++
+	}
+	if n != len(s.handshakes) {
+		panic(fmt.Sprintf("%d handshakes in order, %d in the table", n, len(s.handshakes)))
+	}
+	return n
 }
 
 // startHandshake drives a fresh client to the point where a proof is pending.
@@ -132,7 +144,7 @@ func TestScramUnknownUser(t *testing.T) {
 }
 
 func TestScramDecoySaltIsolation(t *testing.T) {
-	// decoyKey is per-instance: a shared decoy salt would be a global oracle
+	// the decoy key is per-instance: a shared decoy salt would be a global oracle
 	// for account existence across a cluster.
 	a, b := newTestServer(t), newTestServer(t)
 	first, err := a.ProcessClientFirstMessage("ghost", "n1")
@@ -152,17 +164,22 @@ func TestScramDecoySaltIsolation(t *testing.T) {
 	eq(t, first.ArgonThreads, uint8(DefaultArgonThreads), "fallback threads")
 }
 
-func TestScramDecoySaltMultiBlock(t *testing.T) {
-	s := newTestServer(t)
+// A decoy salt is one HMAC of the name after another, to the length the
+// credentials' salts have. These are v0.8.0's bytes: under a kept key an
+// unknown name whose salt changed with a version would stand out from the known.
+func TestScramDecoySaltKnownAnswer(t *testing.T) {
+	const want = "UbZBTLrCv26V7bMYhZ/MmjHnFaT9jldaTySvIEJoA3RG2dDIw5iQt+y2mntHmSfFn6WX7j70Cv8/TzZy7i0X8A=="
+	s, err := NewScramServerWithDecoyKey(bytes.Repeat([]byte{1}, MinDecoyKeyLen))
+	noErr(t, err, "server")
+	defer s.Stop()
 	cred := testCredential(t, "u", "SecurePassword123")
-	cred.Salt = make([]byte, 48) // exceeds one HMAC-SHA256 block
+	cred.Salt = make([]byte, MaxArgonSaltLen)
 	noErr(t, s.AddCredential(cred), "AddCredential")
-
-	msg, err := s.ProcessClientFirstMessage("ghost", "n")
-	noErr(t, err, "first message")
-	raw, err := base64.StdEncoding.DecodeString(msg.Salt)
-	noErr(t, err, "decode")
-	eq(t, len(raw), 48, "decoy salt length")
+	for range 2 {
+		msg, err := s.ProcessClientFirstMessage("mallory", "n")
+		noErr(t, err, "first message")
+		eq(t, msg.Salt, want, "decoy salt")
+	}
 }
 
 func TestScramReplayAndUnknownNonce(t *testing.T) {
@@ -289,6 +306,7 @@ func TestScramProofEncoding(t *testing.T) {
 		{"empty", "", ErrSCRAMInvalidProofLen},
 		{"short", base64.StdEncoding.EncodeToString(make([]byte, 16)), ErrSCRAMInvalidProofLen},
 		{"long", base64.StdEncoding.EncodeToString(make([]byte, sha256.Size+1)), ErrSCRAMInvalidProofLen},
+		{"trailing bits", strings.Repeat("A", 42) + "B=", ErrSCRAMInvalidProof},
 		{"zeroed", base64.StdEncoding.EncodeToString(make([]byte, sha256.Size)), ErrInvalidCredentials},
 	}
 	for _, tc := range cases {
@@ -350,7 +368,7 @@ func TestScramTimeouts(t *testing.T) {
 
 	c.state = scramClientAwaitFinal
 	c.startTime = time.Now().Add(-2 * ScramHandshakeTimeout)
-	c.authMessage = "seeded"
+	c.authMessage = []byte("seeded")
 	c.serverKey = make([]byte, sha256.Size)
 	errIs(t, c.VerifyServerFinalMessage(ServerFinalMessage{}), ErrSCRAMTimeout, "client timeout on server-final")
 }
@@ -364,10 +382,10 @@ func TestScramCleanup(t *testing.T) {
 	eq(t, handshakeCount(s), 5, "registered handshakes")
 
 	s.mu.Lock()
-	e := s.order.Front()
+	h := s.order.next
 	for range 3 { // the oldest three: the order is by age
-		e.Value.(*handshake).createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
-		e = e.Next()
+		h.createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
+		h = h.next
 	}
 	s.mu.Unlock()
 

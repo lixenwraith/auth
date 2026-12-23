@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -159,13 +160,10 @@ func (v *Verifier) Open(t *Token, body Body, now time.Time) error {
 	if len(v.Keys) == 0 || len(v.Keys) > MaxKeys || !validDomain(v.Domain) {
 		return ErrKeys
 	}
-	signedBy := false
-	for _, key := range v.Keys {
-		if signedBy = Verify(key, t.Sig, v.Domain, t.Body); signedBy {
-			break
-		}
-	}
-	if !signedBy {
+	message := Message(v.Domain, t.Body)
+	if !slices.ContainsFunc(v.Keys, func(key ed25519.PublicKey) bool {
+		return len(key) == ed25519.PublicKeySize && ed25519.Verify(key, message, t.Sig)
+	}) {
 		return ErrSignature
 	}
 	dec := json.NewDecoder(bytes.NewReader(t.Body))

@@ -20,9 +20,32 @@ What earlier agents learned that neither the rules nor the documents state.
   place either is reported.
 - A server option sets `serverLimits`, read before a server exists, never the
   server: a refused one builds and starts nothing.
-  The server `NewScramServer` returns for it has no maps, no list and no
+  The server `NewScramServer` returns for it has no maps, no order and no
   goroutine: a new `ScramServer` method reads `refused` under the lock before
   it touches any of them.
 - A guard's removal is tried on a copy of the module, never in the checkout.
   One whose removal passes the suite is an untested guard, or a redundant one
   to delete.
+- `internal/argon2` is where Argon2id runs; the tests import `x/crypto`'s to
+  check it. A record's or a credential's bytes depend on every line of it:
+  `FuzzIDKey` for a minute is the gate of a change there. `-tags purego` runs
+  the Go kernel alone, `-gcflags=-l` alone holds the `clear(in)` of `key`, and
+  no test holds the yield in `compute`.
+- A `KDF` holds idle memory weakly, so a test that looks at `idle` turns
+  collection off (`debug.SetGCPercent(-1)`), or one between two lines takes it.
+  The length of `idle` is safe to read: it counts the memories left, collected
+  or not.
+- `apart` in `internal/argon2` is why no copy of H0 or the key outlives a run,
+  but for the two its comment names. A `clear` in its place misses the copies
+  the compiler makes: an inlined `blake2b.Sum512` keeps its result in the
+  caller's frame.
+- What a run leaves at 64 MiB does not show at the few KiB a test takes: making
+  the memory sets a collection off, which moves stacks and sends signals, and a
+  signal saves the registers. Look for any eight bytes of a digest in a process
+  that derived before, collected twice and derived again: before the registers
+  were seen to, two such processes in five held one.
+- js/wasm has one thread and preempts nothing: without the yield in `compute`, a
+  derivation of one lane stops the program's other goroutines until it is done.
+  The page's own events wait for it either way, as they did in v0.8.0.
+- A benchmark that reads one token over and over trains the branch predictor on
+  it: a scan of 340 ns showed as 90. Read many in turn.

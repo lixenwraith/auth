@@ -7,6 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"runtime"
+	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -232,12 +235,16 @@ func TestValidatePHCHashFormat(t *testing.T) {
 
 		{"version empty", build("argon2id", "", params, okSalt, okDigest), ErrPHCInvalidFormat},
 		{"version malformed", build("argon2id", "version=19", params, okSalt, okDigest), ErrPHCInvalidFormat},
+		{"version unnamed", build("argon2id", "19", params, okSalt, okDigest), ErrPHCInvalidFormat},
 		{"version leading zero", build("argon2id", "v=019", params, okSalt, okDigest), ErrPHCInvalidFormat},
 		{"version negative", build("argon2id", "v=-19", params, okSalt, okDigest), ErrPHCInvalidFormat},
 		{"version too low", build("argon2id", "v=18", params, okSalt, okDigest), ErrPHCInvalidFormat},
 		{"version too high", build("argon2id", "v=20", params, okSalt, okDigest), ErrPHCInvalidFormat},
 
 		{"parameters empty", std("", okSalt, okDigest), ErrPHCInvalidFormat},
+		{"memory unnamed", std("65536,t=3,p=4", okSalt, okDigest), ErrPHCInvalidFormat},
+		{"time unnamed", std("m=65536,3,p=4", okSalt, okDigest), ErrPHCInvalidFormat},
+		{"threads unnamed", std("m=65536,t=3,4", okSalt, okDigest), ErrPHCInvalidFormat},
 		{"parameters reordered", std("t=3,m=65536,p=4", okSalt, okDigest), ErrPHCInvalidFormat},
 		{"parameters spaced", std("m=65536, t=3, p=4", okSalt, okDigest), ErrPHCInvalidFormat},
 		{"parameters trailing", std("m=65536,t=3,p=4,x=1", okSalt, okDigest), ErrPHCInvalidFormat},
@@ -269,7 +276,8 @@ func TestValidatePHCHashFormat(t *testing.T) {
 		{"digest at cap", std(params, okSalt, rawB64(MaxArgonKeyLen)), nil},
 		{"digest over cap", std(params, okSalt, rawB64(MaxArgonKeyLen+1)), ErrPHCInvalidHash},
 
-		// Canonical PHC fields cannot contain whitespace.
+		// one record has one spelling: no bits past the last byte, no whitespace
+		{"digest with trailing bits", std(params, okSalt, okDigest[:len(okDigest)-1]+"B"), ErrPHCInvalidHash},
 		{"digest with newline", std(params, okSalt, okDigest[:20]+"\n"+okDigest[20:]), ErrPHCInvalidHash},
 	}
 
@@ -351,37 +359,125 @@ func TestMigrateFromPHCShortSalt(t *testing.T) {
 	}
 }
 
-func TestConcurrentPasswordOperations(t *testing.T) {
-	const pw = "testPassword123"
-	hash, err := HashPassword(pw, cheapArgon...)
+// A KDF runs no more derivations at once than its bound, each in memory of its
+// own: every goroutine gets the answer for its own password, and no more memory
+// is left than the bound
+func TestAKDFKeepsItsBoundAcrossGoroutines(t *testing.T) {
+	const pw, bound = "testPassword123", 2
+	k := NewKDF(bound)
+	hash, err := k.HashPassword(pw, cheapArgon...)
 	noErr(t, err, "HashPassword")
 
 	const n = 16
 	errs := make(chan error, 2*n)
 	var wg sync.WaitGroup
 	for i := range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := VerifyPassword(pw, hash); err != nil {
+		wg.Go(func() {
+			if err := k.VerifyPassword(pw, hash); err != nil {
 				errs <- err
 			}
 			local := fmt.Sprintf("password-%04d", i)
-			h, err := HashPassword(local, cheapArgon...)
+			h, err := k.HashPassword(local, cheapArgon...)
+			if err == nil {
+				err = VerifyPassword(local, h)
+			}
 			if err != nil {
 				errs <- err
-				return
 			}
-			if err := VerifyPassword(local, h); err != nil {
-				errs <- err
-			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)
 	for err := range errs {
 		t.Errorf("concurrent operation: %v", err)
 	}
+	isTrue(t, len(k.idle) <= bound, fmt.Sprintf("%d memories of a KDF of %d", len(k.idle), bound))
+}
+
+// Every method of a KDF derives on it, and never on the one the functions share,
+// which has no bound: a server's four at once would be as many as log in. Every
+// function, and a client given no KDF, derives on the shared one.
+func TestEachDerivationRunsOnItsKDF(t *testing.T) {
+	const pw = "testPassword123"
+	salt := make([]byte, DefaultArgonSaltLen)
+	record := phcFor(pw, salt, DefaultArgonKeyLen)
+	short := phcFor(pw, salt, 16) // migrating it derives twice
+	for name, on := range map[string]struct {
+		kdf    func(k *KDF) error
+		shared func() error
+	}{
+		"HashPassword": {
+			func(k *KDF) error { _, err := k.HashPassword(pw, cheapArgon...); return err },
+			func() error { _, err := HashPassword(pw, cheapArgon...); return err }},
+		"VerifyPassword": {
+			func(k *KDF) error { return k.VerifyPassword(pw, record) },
+			func() error { return VerifyPassword(pw, record) }},
+		"MigrateFromPHC": {
+			func(k *KDF) error { _, err := k.MigrateFromPHC("u", pw, short); return err },
+			func() error { _, err := MigrateFromPHC("u", pw, short); return err }},
+		"NewCredential": {
+			func(k *KDF) error { _, err := k.NewCredential("u", pw, cheapArgon...); return err },
+			func() error { _, err := NewCredential("u", pw, cheapArgon...); return err }},
+		"DeriveCredential": {
+			func(k *KDF) error { _, err := k.DeriveCredential("u", pw, salt, 1, 8, 1); return err },
+			func() error { _, err := DeriveCredential("u", pw, salt, 1, 8, 1); return err }},
+		"a client": {
+			func(k *KDF) error {
+				return challengedAt(t, NewScramClient("u", pw, WithMinArgonCost(1, 8), WithKDF(k), WithKDF(nil)), Cost{1, 8, 1})
+			},
+			func() error {
+				return challengedAt(t, NewScramClient("u", pw, WithMinArgonCost(1, 8)), Cost{1, 8, 1})
+			}},
+	} {
+		k := NewKDF(1)
+		shared.idle = nil
+		noErr(t, on.kdf(k), name)
+		eq(t, len(k.idle), 1, name+": memory left on the KDF given")
+		eq(t, len(shared.idle), 0, name+": memory left on the shared one")
+		noErr(t, on.shared(), name)
+		eq(t, len(shared.idle), 1, name+": memory left on the shared one by the function")
+	}
+}
+
+// A derivation runs in idle memory of its size, whatever its lanes, leaves nothing
+// of a password there, and loses it to a collection. Another cost's is left
+// alone: a cheap derivation would hold a costly one's.
+func TestAKDFUsesItsMemoryAgainUntilACollection(t *testing.T) {
+	runtime.GC() // ends a cycle under way
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	k := NewKDF(2)
+	derive := func(memory uint32, threads uint8) {
+		_, err := k.HashPassword("testPassword123", WithCost(Cost{Time: 1, Memory: memory, Threads: threads}))
+		noErr(t, err, "HashPassword")
+	}
+	func() {
+		derive(128, 1)
+		taken := k.take(len(*k.idle[0].Value())) // as another derivation holds it meanwhile
+		derive(128, 1)
+		isTrue(t, taken != nil && k.idle[0].Value() != taken, "two at once have memory each")
+		derive(64, 1)
+		eq(t, len(k.idle), 2, "memories idle after a cheaper derivation, which makes its own")
+		derive(128, 3)
+		eq(t, len(k.idle), 2, "memories idle after one of the first's size, which uses it again")
+		for _, kept := range k.idle {
+			for _, block := range *kept.Value() {
+				isTrue(t, !slices.ContainsFunc(block[:], func(word uint64) bool { return word != 0 }), "a derivation leaves zeros")
+			}
+		}
+	}()
+	runtime.GC()
+	for _, kept := range k.idle {
+		isTrue(t, kept.Value() == nil, "idle memory is collected")
+	}
+	derive(128, 1)
+	eq(t, len(k.idle), 1, "memories known after what was collected is forgotten")
+}
+
+// A KDF without a bound asked for is a mistake in the program, refused where
+// it is made
+func TestAKDFNeedsABound(t *testing.T) {
+	defer func() { isTrue(t, recover() != nil, "NewKDF(0) panics") }()
+	NewKDF(0)
 }
 
 func FuzzParsePHC(f *testing.F) {
