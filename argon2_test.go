@@ -270,7 +270,8 @@ func TestValidatePHCHashFormat(t *testing.T) {
 		{"digest at cap", std(params, okSalt, rawB64(MaxArgonKeyLen)), nil},
 		{"digest over cap", std(params, okSalt, rawB64(MaxArgonKeyLen+1)), ErrPHCInvalidHash},
 
-		// Canonical PHC fields cannot contain whitespace.
+		// one record has one spelling: no bits past the last byte, no whitespace
+		{"digest with trailing bits", std(params, okSalt, okDigest[:len(okDigest)-1]+"B"), ErrPHCInvalidHash},
 		{"digest with newline", std(params, okSalt, okDigest[:20]+"\n"+okDigest[20:]), ErrPHCInvalidHash},
 	}
 

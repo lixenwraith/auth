@@ -20,7 +20,7 @@ What earlier agents learned that neither the rules nor the documents state.
   place either is reported.
 - A server option sets `serverLimits`, read before a server exists, never the
   server: a refused one builds and starts nothing.
-  The server `NewScramServer` returns for it has no maps, no list and no
+  The server `NewScramServer` returns for it has no maps, no order and no
   goroutine: a new `ScramServer` method reads `refused` under the lock before
   it touches any of them.
 - A guard's removal is tried on a copy of the module, never in the checkout.

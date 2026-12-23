@@ -324,7 +324,7 @@ func parsePHC(phcHash string) (*phcResult, error) {
 	if time > 1000 {
 		return nil, fmt.Errorf("%w: time parameter exceeds maximum (1000)", ErrPHCInvalidFormat)
 	}
-	salt, err := decodeBase64(parts[4], base64.RawStdEncoding, MaxArgonSaltLen)
+	salt, err := decodeBase64(parts[4], phcBase64, MaxArgonSaltLen)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPHCInvalidSalt, err)
 	}
@@ -332,7 +332,7 @@ func parsePHC(phcHash string) (*phcResult, error) {
 		return nil, fmt.Errorf("%w: salt too short (%d bytes)", ErrPHCInvalidSalt, len(salt))
 	}
 
-	hash, err := decodeBase64(parts[5], base64.RawStdEncoding, MaxArgonKeyLen)
+	hash, err := decodeBase64(parts[5], phcBase64, MaxArgonKeyLen)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrPHCInvalidHash, err)
 	}

@@ -59,3 +59,24 @@ Measured and not built:
   each derivation it cost more in page faults than the derivation.
 - `x/crypto`'s own functions through `go:linkname`: a consumer's build picks the
   version, and nothing would check that the name still means the same.
+
+## 4. The SCRAM server's steps
+
+Medians of four runs, one goroutine unless it says otherwise:
+
+```
+                        v0.8.0                 v0.9.0
+a hello                 2.8 µs   1,040 B       1.6 µs     264 B
+a hello, four at once   4.4                    2.0
+a proof                 6.7      2,072         5.4      1,456
+a pending handshake     293 B, 501 unknown     285 B, known or not
+```
+
+- **The lock is what hellos arriving together wait on,** so the random bytes are
+  read before it, and under it the decoy's HMAC keeps its keyed state.
+- **An unknown name costs what a known one does,** in memory as in work: every
+  one's handshake points at the same empty credential.
+- **One function builds the message both proofs sign,** once a step.
+- What is left is SHA-256 and the system's random source. `crypto/hmac` keys
+  itself anew for a proof in five allocations: an HMAC of auth's own would save
+  them, and is not worth owning.

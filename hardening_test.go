@@ -152,6 +152,24 @@ func TestScramRegistrationRevocationAndStop(t *testing.T) {
 	errIs(t, s.AddCredential(cred), ErrSCRAMStopped, "register after stop")
 }
 
+// A proof fails that was right when it was claimed if its credential is gone or
+// another by the time it has checked: the server reads its credentials again
+func TestScramARevocationDuringTheProofWins(t *testing.T) {
+	s, user, pw, cred := setupScram(t)
+	for name, revoke := range map[string]func(){
+		"removed":  func() { delete(s.credentials, user) },
+		"replaced": func() { again := *s.credentials[user]; s.credentials[user] = &again },
+	} {
+		noErr(t, s.AddCredential(cred), "AddCredential")
+		final := startHandshake(t, s, user, pw)
+		s.mu.Lock()
+		revoke() // the table alone: a claimed handshake is out of a revocation's reach
+		s.mu.Unlock()
+		_, err := s.ProcessClientFinalMessage(final.FullNonce, final.ClientProof)
+		errIs(t, err, ErrInvalidCredentials, name)
+	}
+}
+
 func TestScramStableDecoyKey(t *testing.T) {
 	key := bytes.Repeat([]byte{1}, 32)
 	a, err := NewScramServerWithDecoyKey(key)
@@ -358,7 +376,7 @@ func TestAHelloReadsTheFrontOfTheOrderAlone(t *testing.T) {
 		noErr(t, err, "hello")
 	}
 	s.mu.Lock()
-	s.order.Back().Value.(*handshake).createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
+	s.order.prev.createdAt = time.Now().Add(-2 * ScramHandshakeTimeout)
 	s.mu.Unlock()
 	_, err := s.ProcessClientFirstMessage("u", "n3")
 	noErr(t, err, "hello")
