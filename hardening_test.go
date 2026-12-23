@@ -362,14 +362,6 @@ func TestScramClientBoundsAChallengesLanes(t *testing.T) {
 	errIs(t, err, ErrSCRAMParamsTooLarge, "a ceiling of no lanes")
 }
 
-// A client's derivation is run by the KDF it is given, and nil gives it none
-func TestScramClientDerivesOnItsKDF(t *testing.T) {
-	k := NewKDF(1)
-	c := NewScramClient("u", "password123", WithMinArgonCost(1, 8), WithKDF(k), WithKDF(nil))
-	noErr(t, challengedAt(t, c, Cost{1, 8, 1}), "a challenge")
-	eq(t, len(k.idle), 1, "the derivations of the KDF given")
-}
-
 // A login's derivation is the client's alone: at the default cost, 64 MiB, the
 // server's two steps allocate a few KiB, so logins at once cost it no more
 func TestALoginCostsTheServerNoDerivation(t *testing.T) {

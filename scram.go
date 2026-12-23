@@ -320,7 +320,7 @@ type handshake struct {
 var nobody = &Credential{StoredKey: make([]byte, sha256.Size)}
 
 // ScramServer holds the credentials and the handshakes in flight. It is safe
-// for concurrent use; Stop ends it.
+// for concurrent use and is not copied; Stop ends it.
 type ScramServer struct {
 	credentials   map[string]*Credential
 	handshakes    map[string]*handshake
@@ -745,9 +745,9 @@ func WithMaxArgonThreads(threads uint8) ScramClientOption {
 	}
 }
 
-// WithKDF has k run the client's derivation: many clients that share one spend
-// no more memory than its bound, however many log in at once. The wait for its
-// turn counts against ScramHandshakeTimeout.
+// WithKDF has k run the client's derivation: clients that share one derive no
+// more at once than its bound, however many log in. The wait for its turn counts
+// against ScramHandshakeTimeout.
 func WithKDF(k *KDF) ScramClientOption {
 	return func(c *ScramClient) {
 		if k != nil {

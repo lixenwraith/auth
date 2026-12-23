@@ -546,18 +546,6 @@ func TestScramNonceUniqueness(t *testing.T) {
 	}
 }
 
-// A server may be held by value from its constructor on, as its locks allow
-// until they are used: nothing in it points to where it was made
-func TestScramServerIsHeldByValue(t *testing.T) {
-	s := *NewScramServer()
-	defer s.Stop()
-	for _, nonce := range []string{"a", "b"} {
-		_, err := s.ProcessClientFirstMessage("u", nonce)
-		noErr(t, err, "hello")
-	}
-	eq(t, handshakeCount(&s), 2, "handshakes")
-}
-
 func TestScramStopIdempotent(t *testing.T) {
 	s := NewScramServer()
 	s.Stop()

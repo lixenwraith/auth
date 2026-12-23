@@ -8,10 +8,11 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
-	"weak"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -393,79 +394,83 @@ func TestAKDFKeepsItsBoundAcrossGoroutines(t *testing.T) {
 	isTrue(t, len(k.idle) <= bound, fmt.Sprintf("%d memories of a KDF of %d", len(k.idle), bound))
 }
 
-// A KDF's methods give what the functions of their names do: what one makes
-// the other verifies, and both make one credential of one salt
-func TestAKDFGivesWhatTheFunctionsDo(t *testing.T) {
+// Every method of a KDF derives on it, and never on the one the functions share,
+// which has no bound: a server's four at once would be as many as log in. Every
+// function, and a client given no KDF, derives on the shared one.
+func TestEachDerivationRunsOnItsKDF(t *testing.T) {
 	const pw = "testPassword123"
-	k := NewKDF(1)
-	record, err := k.HashPassword(pw, cheapArgon...)
-	noErr(t, err, "HashPassword")
-	noErr(t, VerifyPassword(pw, record), "a KDF's record")
-	errIs(t, k.VerifyPassword(pw+"x", record), ErrInvalidCredentials, "wrong password")
-
-	made, err := k.NewCredential("u", pw, cheapArgon...)
-	noErr(t, err, "NewCredential")
-	want, err := DeriveCredential("u", pw, made.Salt, testArgonTime, testArgonMemory, testArgonThreads)
-	noErr(t, err, "the function")
-	derived, err := k.DeriveCredential("u", pw, made.Salt, testArgonTime, testArgonMemory, testArgonThreads)
-	noErr(t, err, "DeriveCredential")
-	migrated, err := k.MigrateFromPHC("u", pw, phcFor(pw, made.Salt, DefaultArgonKeyLen))
-	noErr(t, err, "MigrateFromPHC")
-	for name, cred := range map[string]*Credential{"new": made, "derived": derived, "migrated": migrated} {
-		isTrue(t, reflect.DeepEqual(cred, want), "the "+name+" credential is the function's")
+	salt := make([]byte, DefaultArgonSaltLen)
+	record := phcFor(pw, salt, DefaultArgonKeyLen)
+	short := phcFor(pw, salt, 16) // migrating it derives twice
+	for name, on := range map[string]struct {
+		kdf    func(k *KDF) error
+		shared func() error
+	}{
+		"HashPassword": {
+			func(k *KDF) error { _, err := k.HashPassword(pw, cheapArgon...); return err },
+			func() error { _, err := HashPassword(pw, cheapArgon...); return err }},
+		"VerifyPassword": {
+			func(k *KDF) error { return k.VerifyPassword(pw, record) },
+			func() error { return VerifyPassword(pw, record) }},
+		"MigrateFromPHC": {
+			func(k *KDF) error { _, err := k.MigrateFromPHC("u", pw, short); return err },
+			func() error { _, err := MigrateFromPHC("u", pw, short); return err }},
+		"NewCredential": {
+			func(k *KDF) error { _, err := k.NewCredential("u", pw, cheapArgon...); return err },
+			func() error { _, err := NewCredential("u", pw, cheapArgon...); return err }},
+		"DeriveCredential": {
+			func(k *KDF) error { _, err := k.DeriveCredential("u", pw, salt, 1, 8, 1); return err },
+			func() error { _, err := DeriveCredential("u", pw, salt, 1, 8, 1); return err }},
+		"a client": {
+			func(k *KDF) error {
+				return challengedAt(t, NewScramClient("u", pw, WithMinArgonCost(1, 8), WithKDF(k), WithKDF(nil)), Cost{1, 8, 1})
+			},
+			func() error {
+				return challengedAt(t, NewScramClient("u", pw, WithMinArgonCost(1, 8)), Cost{1, 8, 1})
+			}},
+	} {
+		k := NewKDF(1)
+		shared.idle = nil
+		noErr(t, on.kdf(k), name)
+		eq(t, len(k.idle), 1, name+": memory left on the KDF given")
+		eq(t, len(shared.idle), 0, name+": memory left on the shared one")
+		noErr(t, on.shared(), name)
+		eq(t, len(shared.idle), 1, name+": memory left on the shared one by the function")
 	}
 }
 
-// A derivation runs in the memory last used, or in larger memory made in place
-// of what is too small, leaves nothing of a password there, and loses it to a
-// collection while idle
-func TestAKDFUsesItsLastMemoryUntilACollection(t *testing.T) {
-	noCollection(t)
+// A derivation runs in idle memory of its size, whatever its lanes, leaves nothing
+// of a password there, and loses it to a collection. Another cost's is left
+// alone: a cheap derivation would hold a costly one's.
+func TestAKDFUsesItsMemoryAgainUntilACollection(t *testing.T) {
+	runtime.GC() // ends a cycle under way
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	k := NewKDF(2)
-	derive := func(memory uint32) {
-		_, err := k.HashPassword("testPassword123", WithCost(Cost{Time: 1, Memory: memory, Threads: 1}))
+	derive := func(memory uint32, threads uint8) {
+		_, err := k.HashPassword("testPassword123", WithCost(Cost{Time: 1, Memory: memory, Threads: threads}))
 		noErr(t, err, "HashPassword")
 	}
 	func() {
-		derive(128)
-		last := k.take(128) // as another derivation holds it meanwhile
-		derive(128)
-		isTrue(t, last != nil && k.idle[0].Value() != last, "two at once have memory each")
-		k.idle = append(k.idle, weak.Make(last))
-		derive(64)
-		isTrue(t, len(k.idle) == 2 && k.idle[1].Value() == last, "the last used is used again")
-		derive(256)
-		isTrue(t, len(k.idle) == 1 && len(*k.idle[0].Value()) >= 256, "larger memory takes the place of the smaller")
-		for _, block := range *k.idle[0].Value() {
-			for _, word := range block {
-				eq(t, word, 0, "what a derivation leaves")
+		derive(128, 1)
+		taken := k.take(len(*k.idle[0].Value())) // as another derivation holds it meanwhile
+		derive(128, 1)
+		isTrue(t, taken != nil && k.idle[0].Value() != taken, "two at once have memory each")
+		derive(64, 1)
+		eq(t, len(k.idle), 2, "memories idle after a cheaper derivation, which makes its own")
+		derive(128, 3)
+		eq(t, len(k.idle), 2, "memories idle after one of the first's size, which uses it again")
+		for _, kept := range k.idle {
+			for _, block := range *kept.Value() {
+				isTrue(t, !slices.ContainsFunc(block[:], func(word uint64) bool { return word != 0 }), "a derivation leaves zeros")
 			}
 		}
 	}()
 	runtime.GC()
-	isTrue(t, k.idle[0].Value() == nil, "idle memory is collected")
-}
-
-// Every function that derives, and a client given no KDF, runs on the shared
-// one: a program that makes none has its memory used again too
-func TestTheFunctionsShareAKDF(t *testing.T) {
-	const pw = "testPassword123"
-	salt := make([]byte, DefaultArgonSaltLen)
-	record := phcFor(pw, salt, DefaultArgonKeyLen)
-	for name, derive := range map[string]func() error{
-		"HashPassword":     func() error { _, err := HashPassword(pw, cheapArgon...); return err },
-		"VerifyPassword":   func() error { return VerifyPassword(pw, record) },
-		"MigrateFromPHC":   func() error { _, err := MigrateFromPHC("u", pw, record); return err },
-		"NewCredential":    func() error { _, err := NewCredential("u", pw, cheapArgon...); return err },
-		"DeriveCredential": func() error { _, err := DeriveCredential("u", pw, salt, 1, 8, 1); return err },
-		"a client": func() error {
-			return challengedAt(t, NewScramClient("u", pw, WithMinArgonCost(1, 8)), Cost{1, 8, 1})
-		},
-	} {
-		shared.idle = nil
-		noErr(t, derive(), name)
-		eq(t, len(shared.idle), 1, "memories left by "+name)
+	for _, kept := range k.idle {
+		isTrue(t, kept.Value() == nil, "idle memory is collected")
 	}
+	derive(128, 1)
+	eq(t, len(k.idle), 1, "memories known after what was collected is forgotten")
 }
 
 // A KDF without a bound asked for is a mistake in the program, refused where

@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -142,7 +143,7 @@ func WithCost(c Cost) Option {
 type KDF struct {
 	slots chan struct{} // one a derivation; nil for no bound
 	mu    sync.Mutex
-	idle  []weak.Pointer[[]argon2.Block] // all zero, the last used on top
+	idle  []weak.Pointer[[]argon2.Block] // all zero, and a collection's to take
 }
 
 // NewKDF runs at most n derivations at once; it panics without a bound
@@ -162,28 +163,31 @@ func (k *KDF) derive(password string, salt []byte, c Cost, keyLen uint32) []byte
 		k.slots <- struct{}{}
 		defer func() { <-k.slots }()
 	}
-	n := argon2.Blocks(c.Memory, c.Threads)
-	blocks := k.take(n)
-	if blocks == nil {
-		blocks = new(make([]argon2.Block, n))
-	}
-	key := argon2.IDKey(*blocks, password, salt, c.Time, c.Memory, c.Threads, keyLen)
+	var blocks *[]argon2.Block
+	key := argon2.IDKey(password, salt, c.Time, c.Memory, c.Threads, keyLen, func(n int) []argon2.Block {
+		if blocks = k.take(n); blocks == nil {
+			blocks = new(make([]argon2.Block, n))
+		}
+		return *blocks
+	})
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.idle = append(k.idle, weak.Make(blocks))
 	return key
 }
 
-// take is an idle derivation's memory, nil where none of n blocks is left. The
-// last used comes first: taken in turn, each would wait long enough to lose its
-// own to the collection that making another's sets off. A smaller one is let go.
+// take is idle memory of n blocks, nil for none. Memory of another size is left
+// to its own cost: a cheap derivation would hold what a costly one had.
 func (k *KDF) take(n int) *[]argon2.Block {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	for len(k.idle) > 0 {
-		blocks := k.idle[len(k.idle)-1].Value()
-		k.idle = k.idle[:len(k.idle)-1]
-		if blocks != nil && len(*blocks) >= n {
+	for i, kept := range slices.Backward(k.idle) {
+		blocks := kept.Value()
+		if blocks != nil && len(*blocks) != n {
+			continue
+		}
+		k.idle = slices.Delete(k.idle, i, i+1)
+		if blocks != nil {
 			return blocks
 		}
 	}

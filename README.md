@@ -194,8 +194,8 @@ and the server none: a service with many users is better off with it than with
 checking passwords itself.
 
 Where a process derives, it uses the memory again from one derivation to the
-next, so it holds 64 MiB for each one running at once. A derivation leaves its
-memory wiped, and a garbage collection takes back what is idle.
+next, so it holds 64 MiB for each one that ran at once since the last garbage
+collection, which takes back what is idle. A derivation leaves its memory wiped.
 
 The functions set no bound on how many run at once, and a hundred logins
 arriving together would fill 6 GiB. A server puts one of its own around them, with
@@ -212,6 +212,8 @@ err := kdf.VerifyPassword(password, phc)
   for as long as it takes.
 - `WithKDF(kdf)` has it run a `ScramClient`'s derivation, for a process of many
   clients. The wait counts against the exchange's 30 seconds.
+- Each cost uses memory of its own size again. While records of two costs are
+  checked, both costs' memory can be held until a collection.
 - Memory in use is live heap, and the default `GOGC` lets garbage grow to match
   it: where that is too much, set `GOMEMLIMIT`.
 
@@ -351,7 +353,7 @@ go test -run '^$' -bench . -benchmem ./...
 for target in FuzzParsePHC FuzzVerifyPassword FuzzImportCredential FuzzParseBearerToken FuzzScramServerMessages FuzzScramClientMessages; do
     GOMAXPROCS=2 go test -run '^$' -fuzz "^${target}$" -fuzztime=60s -parallel=2
 done
-go test -run '^$' -fuzz '^FuzzIDKey$' -fuzztime=60s ./internal/argon2
+GOMAXPROCS=2 go test -run '^$' -fuzz '^FuzzIDKey$' -fuzztime=60s -parallel=2 ./internal/argon2
 go test -run '^$' -fuzz '^FuzzValid$' -fuzztime=60s ./token
 go test -run '^$' -fuzz '^FuzzToken$' -fuzztime=60s ./bearer
 for target in FuzzOpen FuzzMessage FuzzFresh; do

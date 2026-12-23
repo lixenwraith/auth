@@ -25,3 +25,8 @@ in place, and how to verify it. Finished items leave this list for the
    `ImportCredential`. Once config decodes base64 text into a byte field, tag
    the three with `Export`'s names, and verify by decoding a table `Export`
    wrote into the struct.
+4. **`runtime/secret` around `apart`.** `apart` in `internal/argon2` misses a
+   stack a collection moves and registers a signal saves while H0 or the key
+   passes there. `secret.Do` reaches both, on Linux: elsewhere it is a plain
+   call, so `apart` stays inside it. Take it once it is in a build without
+   `GOEXPERIMENT`, and verify by a search of the process at `GOGC=1`.

@@ -31,11 +31,22 @@ const (
 // Block is what Argon2 counts its memory in, 1 KiB
 type Block [words]uint64
 
-// Blocks is how many blocks a derivation of this cost takes: what it fills and,
-// for each lane, a page to work in
-func Blocks(memory uint32, threads uint8) int {
-	unit := slices * uint32(threads)
-	return int(max(memory/unit*unit, 2*unit) + page*uint32(threads))
+// IDKey derives a key of 1 to 64 bytes in the memory lend gives: the blocks it is
+// asked for or more, all zero. They are zero again when IDKey returns: whoever
+// reads what was there has the key, or checks a guess at the password for next
+// to nothing.
+func IDKey(password string, salt []byte, time, memory uint32, threads uint8, keyLen uint32, lend func(n int) []Block) (key []byte) {
+	// before the memory is asked for: making it sets a collection off, and one
+	// that meets this hash under way keeps copies of what passes through it
+	seeds := make([]Block, 2*int(threads))
+	apart(func() { seed(seeds, password, salt, time, memory, keyLen) })
+
+	d := newDerivation(time, memory, threads, lend)
+	defer d.each(d.wipe)
+	d.plant(seeds)
+	d.compute()
+	apart(func() { key = d.key(keyLen) })
+	return key
 }
 
 // derivation is one run: the blocks it fills, as lanes of size blocks each, the
@@ -45,42 +56,55 @@ type derivation struct {
 	passes, lanes, size uint32
 }
 
-func newDerivation(blocks []Block, time, memory uint32, threads uint8) *derivation {
-	n := Blocks(memory, threads)
-	filled := n - page*int(threads)
+// newDerivation asks for the cost's memory, of which it fills a multiple of the
+// lanes, and a page of scratch for each lane, 16 at least: up to as many, lanes
+// do not change the size, and what one derivation leaves the next can use
+func newDerivation(time, memory uint32, threads uint8, lend func(n int) []Block) *derivation {
+	lanes := uint32(threads)
+	unit := slices * lanes
+	filled := max(memory/unit*unit, 2*unit)
+	n := max(memory, filled) + page*max(lanes, 16)
+	blocks := lend(int(n))
 	return &derivation{
 		blocks: blocks[:filled], scratch: blocks[filled:n],
-		passes: time, lanes: uint32(threads), size: uint32(filled) / uint32(threads),
+		passes: time, lanes: lanes, size: filled / lanes,
 	}
 }
 
-// IDKey derives a key of 1 to 64 bytes in blocks, at least Blocks of them and
-// all zero. They are zero again when it returns: whoever reads what a run left
-// there has the key, or checks a guess at the password for next to nothing.
-func IDKey(blocks []Block, password string, salt []byte, time, memory uint32, threads uint8, keyLen uint32) (key []byte) {
-	d := newDerivation(blocks, time, memory, threads)
-	defer d.each(d.wipe)
+// plant moves the seeds to the lanes they begin
+func (d *derivation) plant(seeds []Block) {
+	for lane := range d.lanes {
+		copy(d.lane(lane), seeds[2*lane:][:2])
+	}
+	clear(seeds)
+	copy(d.scratch, seeds[:2]) // zeros, through the registers the seeds went by
+}
 
-	apart(func() { d.start(password, salt, memory, keyLen) })
-	for pass := range time {
+// compute fills every block after the seeds, pass by pass
+func (d *derivation) compute() {
+	for pass := range d.passes {
 		for slice := range uint32(slices) {
 			d.each(func(lane uint32) { d.segment(pass, slice, lane) })
+			if runtime.GOARCH == "wasm" {
+				runtime.Gosched() // nothing preempts there: other goroutines run here
+			}
 		}
 	}
-	apart(func() { key = d.key(keyLen) })
-	return key
 }
 
 // apart runs f on a stretch of stack it wipes after, as f's values pass there in
 // copies that have no name to clear. It wipes before too: that grows the stack,
-// where growing under f would leave the old one behind with a copy. A collection
-// that shrinks it meanwhile still does.
+// where growing under f would leave the old one behind with a copy. Out of reach
+// are a stack a collection moves under f, and registers a signal saves meanwhile.
 //
 //go:noinline
 func apart(f func()) {
 	wipeStack()
 	defer wipeStack()
 	f()
+	// the same work on zeros: the registers hold f's last digest until another's,
+	// and a signal, as a collection sends them, saves it where nothing wipes it
+	first(new(Block), new([blake2b.Size]byte), 0, 0)
 }
 
 // wipeStack clears more of the stack below its caller than f reaches
@@ -108,7 +132,7 @@ func (d *derivation) lane(lane uint32) []Block {
 
 // wipe zeroes a lane in parts of 256 KiB, with a call between them: one clear of
 // it all could not be interrupted, and would hold a collection up for as long.
-// Its scratch goes too: G run back from what is there gives the last block.
+// Its scratch goes too: G run back from it gives a single pass's last block.
 func (d *derivation) wipe(lane uint32) {
 	d.scratch[page*lane] = Block{}
 	for left := d.lane(lane); len(left) > 0; {
@@ -121,31 +145,32 @@ func (d *derivation) wipe(lane uint32) {
 //go:noinline
 func wipePart(part []Block) { clear(part) }
 
-// start fills the first two blocks of every lane from H0
-func (d *derivation) start(password string, salt []byte, memory, keyLen uint32) {
-	h0 := d.h0(password, salt, memory, keyLen)
-	for lane := range d.lanes {
-		seed(&d.lane(lane)[0], &h0, 0, lane)
-		seed(&d.lane(lane)[1], &h0, 1, lane)
+// seed fills the first two blocks of every lane from H0
+func seed(seeds []Block, password string, salt []byte, time, memory, keyLen uint32) {
+	lanes := uint32(len(seeds) / 2)
+	h0 := initial(password, salt, time, memory, lanes, keyLen)
+	for lane := range lanes {
+		first(&seeds[2*lane], &h0, 0, lane)
+		first(&seeds[2*lane+1], &h0, 1, lane)
 	}
 }
 
-// h0 covers the cost, the password and the salt. The two zero lengths that end
-// its input are the secret and the associated data, which no caller has.
-func (d *derivation) h0(password string, salt []byte, memory, keyLen uint32) [blake2b.Size]byte {
+// initial is H0, over the cost, the password and the salt. The two zero lengths
+// that end its input are the secret and the associated data, which no caller has.
+func initial(password string, salt []byte, time, memory, lanes, keyLen uint32) [blake2b.Size]byte {
 	var buf [1200]byte
 	in := buf[:0]
-	for _, v := range [...]uint32{d.lanes, keyLen, memory, d.passes, Version, variant, uint32(len(password))} {
+	for _, v := range [...]uint32{lanes, keyLen, memory, time, Version, variant, uint32(len(password))} {
 		in = binary.LittleEndian.AppendUint32(in, v)
 	}
 	in = binary.LittleEndian.AppendUint32(append(in, password...), uint32(len(salt)))
 	return blake2b.Sum512(append(append(in, salt...), make([]byte, 8)...))
 }
 
-// seed is a lane's first or second block: H0 and the block's place, hashed out
+// first is a lane's first or second block: H0 and the block's place, hashed out
 // to 1024 bytes as half of each of 30 digests, each of the one before, and the
 // whole of a 31st
-func seed(b *Block, h0 *[blake2b.Size]byte, column, lane uint32) {
+func first(b *Block, h0 *[blake2b.Size]byte, column, lane uint32) {
 	var in [4 + blake2b.Size + 8]byte
 	binary.LittleEndian.PutUint32(in[:], 8*words)
 	copy(in[4:], h0[:])
@@ -168,31 +193,31 @@ func seed(b *Block, h0 *[blake2b.Size]byte, column, lane uint32) {
 // segment fills one lane's part of a slice
 func (d *derivation) segment(pass, slice, lane uint32) {
 	var addresses, zero Block
-	scratch := &d.scratch[page*lane]
+	work := &d.scratch[page*lane]
 	input := Block{uint64(pass), uint64(lane), uint64(slice), uint64(len(d.blocks)), uint64(d.passes), variant}
 	// what makes it Argon2id: no reference depends on the data in the first
 	// half of the first pass, and every later one does
 	independent := pass == 0 && slice < slices/2
 
-	own, size, first := d.lane(lane), d.size/slices, uint32(0)
+	own, size, start := d.lane(lane), d.size/slices, uint32(0)
 	if pass == 0 && slice == 0 {
-		first = 2 // after the seeds
+		start = 2 // after the seeds
 	}
-	for i := first; i < size; i++ {
+	for i := start; i < size; i++ {
 		at := slice*size + i
 		prev := &own[(at+d.size-1)%d.size]
 		random := prev[0]
 		if independent {
-			if i == first || i%words == 0 {
+			if i == start || i%words == 0 {
 				var once Block
 				input[6]++
 				addresses = Block{}
-				fill(&once, &input, &zero, scratch)
-				fill(&addresses, &once, &zero, scratch)
+				fill(&once, &input, &zero, work)
+				fill(&addresses, &once, &zero, work)
 			}
 			random = addresses[i%words]
 		}
-		fill(&own[at], prev, d.reference(random, pass, slice, lane, i), scratch)
+		fill(&own[at], prev, d.reference(random, pass, slice, lane, i), work)
 	}
 }
 
@@ -223,8 +248,9 @@ func (d *derivation) reference(random uint64, pass, slice, lane, i uint32) *Bloc
 func (d *derivation) key(keyLen uint32) []byte {
 	last := &d.blocks[len(d.blocks)-1]
 	for lane := range d.lanes - 1 {
-		for i, w := range d.lane(lane)[d.size-1] {
-			last[i] ^= w
+		block := &d.lane(lane)[d.size-1]
+		for i := range last {
+			last[i] ^= block[i]
 		}
 	}
 	in := binary.LittleEndian.AppendUint32(make([]byte, 0, 4+8*words), keyLen)
@@ -232,7 +258,8 @@ func (d *derivation) key(keyLen uint32) []byte {
 		in = binary.LittleEndian.AppendUint64(in, w)
 	}
 	h, _ := blake2b.New(int(keyLen), nil)
-	defer h.Reset() // from what it holds the key is one step
+	defer h.Reset() // what it holds is one step from the key, as in is
+	defer clear(in) // on the heap where the compiler inlines less
 	h.Write(in)
 	return h.Sum(nil)
 }
