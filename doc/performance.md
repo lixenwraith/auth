@@ -128,3 +128,23 @@ signed.Open, four keys              1,467 B              1,035 B
   `container/list` element beside each.
 - `signed.Open` builds its message once for all keys, and takes the time it did:
   that is the signature checks, 270 µs here and the standard library's.
+
+## 6. A limit's calls
+
+`limit` (v0.10.0) against the table it came from, logwisp's `netacl.Table`,
+65,536 IPv6 clients in turn; medians of five runs:
+
+```
+                                  logwisp's           limit
+an address's key                   149 ns, 1 alloc     38 ns, none
+a hello, its hold and its proof    770                820
+a client tracked                   205 B              224 B
+the longest call, a full table     5.5 ms             1.4 ms
+```
+
+- **A key is the address itself,** compared as it is: no text is made of it.
+- **The longest call** is what hellos arriving together wait on. logwisp's reads
+  every client six times a refill; `limit` reads the front of an order.
+- **A call pays for the clients it forgets,** so the first after a flood and a quiet
+  spell pays for the whole flood: some 15 ms for 65,536, as logwisp's did.
+- Most of a login's rest is five map lookups and three readings of the clock.

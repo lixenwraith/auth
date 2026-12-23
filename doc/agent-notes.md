@@ -21,8 +21,14 @@ What earlier agents learned that neither the rules nor the documents state.
 - A server option sets `serverLimits`, read before a server exists, never the
   server: a refused one builds and starts nothing.
   The server `NewScramServer` returns for it has no maps, no order and no
-  goroutine: a new `ScramServer` method reads `refused` under the lock before
-  it touches any of them.
+  goroutine: a new `ScramServer` method that writes to a map or walks the order
+  reads `refused` under the lock first. Reading a map needs none: nil is empty.
+- `limit`'s tests step its time with `testing/synctest`: the package reads
+  `time.Now` and has no clock to set. A `ScramServer` in such a bubble is stopped
+  before it ends, or its sweep's goroutine fails the test.
+- `limit`'s first client of a /48, and its rate of none, need no guard: a share
+  not made yet is always let in, and a refill of zero owes nothing. Each was
+  written once, and its removal passed every test.
 - A guard's removal is tried on a copy of the module, never in the checkout.
   One whose removal passes the suite is an untested guard, or a redundant one
   to delete.

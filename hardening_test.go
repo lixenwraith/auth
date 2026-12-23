@@ -133,7 +133,8 @@ func TestScramRegistrationRevocationAndStop(t *testing.T) {
 	bad.ArgonTime++
 	errIs(t, s.AddCredential(&bad), ErrSCRAMCredentialProfile, "mixed profile")
 	final := startHandshake(t, s, user, pw)
-	noErr(t, s.AddCredential(cred), "replace")
+	replaced := testCredential(t, user, pw)
+	noErr(t, s.AddCredential(replaced), "replace")
 	_, err := s.ProcessClientFinalMessage(final.FullNonce, final.ClientProof)
 	errIs(t, err, ErrSCRAMInvalidNonce, "replacement invalidates pending proof")
 	final = startHandshake(t, s, user, pw)

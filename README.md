@@ -1,9 +1,10 @@
 # auth
 
 Small, independent authentication components for Go 1.27+: Argon2id password
-hashing and Argon2-SCRAM in the root package, and in subpackages opaque tokens
-(`token`), Ed25519 signed statements (`signed`) and the reader of a request's
-token (`bearer`). The module imports the standard library and
+hashing and Argon2-SCRAM in the root package, and in subpackages a limit on what
+each client attempts (`limit`), a server's side of a login under it (`login`),
+opaque tokens (`token`), Ed25519 signed statements (`signed`) and the reader of a
+request's token (`bearer`). The module imports the standard library and
 `golang.org/x/crypto` alone, and `bearer` alone imports `net/http`.
 
 ## Argon2-SCRAM
@@ -38,7 +39,10 @@ existence to repeated probes. Always call `server.Stop()` at shutdown.
 Both constructors take options for one server's limits:
 `WithHandshakeLimit(n)`, 1 to 1,048,576 handshakes in flight in place of 4096,
 and `WithHandshakeTimeout(d)`, over zero and an hour at most in place of 30
-seconds; a client's own exchange keeps 30. A value out of range is
+seconds; a client's own exchange keeps 30. `WithProfile(cost)` holds every
+credential to that cost and a 16-byte salt, and shows it to unknown names from the
+first hello on: a server that may start without a user wants it, or an unknown name
+is shown the default cost until the first one is added. A value out of range is
 `ErrSCRAMServerOption`: `NewScramServerWithDecoyKey` returns it, and the server
 `NewScramServer` returns answers every step with it.
 
@@ -50,6 +54,9 @@ The exchange is:
 4. Server: `ProcessClientFinalMessage(proof.FullNonce, proof.ClientProof)`.
 5. Client: `VerifyServerFinalMessage(final)` before accepting login or any token
    delivered with it.
+
+A server open to a network runs steps 2 and 4 through
+[`login`](#a-login-under-a-limit), which bounds what each client may try.
 
 ### The client's bounds
 
@@ -88,9 +95,12 @@ the three byte fields as padded base64.
   write (`ErrCredUnknownKey`). A number may be of any integer kind, an
   integral float or a `json.Number`; one its field cannot hold is
   `ErrCredOutOfRange`.
-- The struct's `toml` tags name the four scalars alone: the byte fields are
-  base64 text only through `Export` and `ImportCredential`, the way a file
-  goes.
+- `CredentialText` is that form as a struct of text and whole numbers, under the
+  same `toml` and `json` keys: a field for a TOML decoder, `lixenwraith/config`
+  or a strict `json.Decoder` to fill, whose `Credential()` checks it by
+  `ImportCredential`'s rules. A stray key is the decoder's to refuse.
+- `Credential`'s own `toml` tags name the four scalars alone, as a TOML decoder
+  reads a byte field as a list of numbers.
 
 `ValidateUsername(name)` and `a.SameProfile(b)` are the server's own checks of
 a name and of two credentials' shared profile, for a loader to run before a
@@ -127,10 +137,11 @@ state. Challenges and final messages are single-use; errors consume client state
 for retry. Secret clearing is best effort; Go strings and runtime copies cannot
 be reliably erased.
 
-All credentials in a server must share Argon2 parameters and salt length: the
-first one added sets that profile for the server's life, and `AddCredential`
-returns `ErrSCRAMCredentialProfile` for another. Load the full credential set
-before accepting traffic and use identical profiles on replicas.
+All credentials in a server must share Argon2 parameters and salt length:
+`WithProfile`, or else the first one added, sets that profile for the server's
+life, and `AddCredential` returns `ErrSCRAMCredentialProfile` for another. Load
+the full credential set before accepting traffic and use identical profiles on
+replicas.
 Unknown users receive stable decoy challenges and fail at the proof step with
 `ErrInvalidCredentials`, as wrong passwords do. This reduces enumeration signals;
 it is not a guarantee against statistical timing analysis. Application responses,
@@ -139,10 +150,93 @@ registration, logging, and rate limits must not disclose account existence.
 `AddCredential` validates and copies its input; check the returned error.
 Replacement and `RemoveCredential(username)` invalidate pending handshakes for
 that user. They do not revoke tokens or application sessions already issued.
+Adding a credential the server has already changes nothing, so a service whose
+store another process changes adds what the store holds at every step
+([`login`](#a-login-under-a-limit)'s `Refresh`).
 `Abandon(fullNonce)` frees one handshake whose client went away after the
 challenge, so a dropped connection does not hold its slot for the handshake
 timeout; call it instead of running the proof step with an empty proof. `Stop`
 discards pending handshakes and rejects further authentication.
+
+## A limit on each client
+
+`limit` bounds what one client may attempt: a burst refilled at a rate, and how
+many attempts it leaves unfinished.
+
+```go
+table := limit.New(limit.Limits{Burst: 10, Rate: 10.0 / 60}) // 10, then 10 a minute
+client := limit.Addr(addr)                                   // a netip.Addr
+if !table.Take(client) {
+    retryAfter := table.Wait(client)
+    // refuse
+}
+```
+
+- `limit.Addr(addr)` is the client at an address. An IPv6 one counts by its /64,
+  which one host usually holds whole, link-local per zone; an IPv4 address mapped
+  into IPv6 or carried by NAT64 is the IPv4 client. The address is the caller's to
+  establish: behind a proxy it is the one the proxy names, believed from the proxy
+  alone, or every player shares one budget.
+- `limit.Name(name)` is a client by name, an account that has proved itself. Never
+  key a login by the name it claims: anyone could lock a name out.
+- `Limits` are `Burst` and `Rate` (attempts at once, and a second), `Slots`
+  (unfinished at once), `Pool` (what the slots stand for in all, such as a server's
+  4096 handshakes) and `Keys` (clients tracked at once, 65,536 unless set). An IPv6
+  /48, 65,536 /64s that are free to whoever holds it, takes a sixteenth of the keys
+  and of the pool at most.
+- A table full of clients refuses new ones: it fails closed. One it tracks is never
+  refused for want of room, and one that owes nothing makes room, a whole refill
+  after it came to rest at the latest.
+- `Take` spends an attempt, and with `Slots` takes a slot, which `Release` frees or
+  `Hold(client, id, life)` keeps under an id until `Done` or its time is up.
+  `Wait` is how long until `Take` would admit the client. `Refund` returns an
+  attempt that did not count.
+- `Limits.Validate()` reports limits that would not limit as written: call it on
+  limits an operator sets. A table made of such admits nobody.
+
+A call costs the same however many clients are tracked, some 230 bytes each, but
+for those it forgets: the first after a flood pays for all of that flood.
+
+## A login under a limit
+
+`login` runs a server's two steps of the exchange for whichever transport carries
+them. It imports no `net/http`.
+
+```go
+logins := login.Server{
+    Scram: func() *auth.ScramServer { return scram },
+    Limit: limit.New(limit.Limits{Burst: 10, Rate: 10.0 / 60, Slots: 10,
+        Pool: auth.ScramMaxHandshakes}),
+}
+challenge, err := logins.Begin(client, hello) // auth.ClientFirstRequest
+final, err := logins.Finish(client, proof)    // auth.ClientFinalRequest
+```
+
+- A hello costs an attempt and holds a slot until its proof, or for the server's
+  handshake timeout. A proof for no exchange its client holds, a stray one or one
+  that comes too late or from another address, costs an attempt as well.
+- **Answer a client by the sentinel, never with the error's text:** `ErrThrottled`
+  (HTTP's 429, with `Limit.Wait` as its `Retry-After`), `ErrBusy` (503),
+  `ErrMalformed` (400) and `ErrFailed` (401). Every refused proof is one
+  `ErrFailed`; the error's text is its cause, which tells a wrong password from an
+  expired exchange, for the log.
+- A success stays charged until `Refund(client)`. Refund it only where what it made
+  is bounded for its subject, as `token.NewTable`'s share does, or one valid
+  password makes sessions without end.
+- `Abandon(client, fullNonce)` ends an exchange whose connection closed before its
+  proof.
+- `Refresh`, a field of its own, is for credentials that change while the server
+  runs, in a store an operator writes to. It runs in both steps, once the attempt is
+  charged, and has the server hold the user's credential as the store does now, with
+  `AddCredential` or `RemoveCredential`; its error is `ErrBusy`. A proof is checked
+  after it: one that succeeds was made with the credential `Refresh` saw, so a reset
+  password never outlives its reset. Whatever a success then writes is still the
+  store's to hold to that credential, in the statement that writes it. Give the
+  lookup a context the client cannot cancel: one that hangs up in the middle
+  spends a database connection otherwise.
+- The client's address, a channel binding (an option of `Finish`), a bound and a
+  deadline on every body, what a success is given and the wire's form stay the
+  caller's.
 
 ## Password hashing and migration
 
@@ -331,13 +425,14 @@ keys.
 - SCRAM client band: from 64 MiB and 3 iterations to twice that by default, 16 lanes; trusted local policy can override
 - Argon2 combined work: memory×iterations ≤786432 KiB-passes (4×default)
 - Pending server handshakes: 4096, with a 30-second timeout, unless a server's options set others; a full table drops its oldest
+- Clients a `limit.Table` tracks: 65,536 unless set, a sixteenth of them an IPv6 /48's; a full table refuses a new one
 - Bearer credential (`ParseBearerToken`): 16 KiB
 - Opaque token: 43 characters, 32 bytes of entropy; a table's bounds are its maker's
 - Signed token: a body of 1024 bytes, a signature of 64, 4 keys a verifier
 
 These are per-operation ceilings, not aggregate memory/CPU quotas. Set transport
 body/frame limits **before decoding**, use connection/request deadlines, rate
-limit by peer/account, and bound concurrent derivations for your available RAM.
+limit by peer (`limit`), and bound concurrent derivations for your available RAM.
 The server proof path only hashes/HMACs; registration, migration, password checks,
 and SCRAM clients run Argon2. Apply limits to all of those routes. Username and
 password normalization is application policy and must be identical at both ends.
@@ -354,6 +449,9 @@ for target in FuzzParsePHC FuzzVerifyPassword FuzzImportCredential FuzzParseBear
     GOMAXPROCS=2 go test -run '^$' -fuzz "^${target}$" -fuzztime=60s -parallel=2
 done
 GOMAXPROCS=2 go test -run '^$' -fuzz '^FuzzIDKey$' -fuzztime=60s -parallel=2 ./internal/argon2
+for target in FuzzTable FuzzAddr; do
+    go test -run '^$' -fuzz "^${target}$" -fuzztime=60s ./limit
+done
 go test -run '^$' -fuzz '^FuzzValid$' -fuzztime=60s ./token
 go test -run '^$' -fuzz '^FuzzToken$' -fuzztime=60s ./bearer
 for target in FuzzOpen FuzzMessage FuzzFresh; do
