@@ -2,8 +2,9 @@
 
 Working design. v0.7.0 landed its first part: `token`, `signed` and `bearer`,
 which the [README](../README.md) documents. v0.8.0 went to parameters a
-settings file can fill and to hardening, documented there too. `limit` and
-`login`, the first two items of [todo.md](todo.md), build on what follows.
+settings file can fill and to hardening, documented there too, and v0.9.0 to
+[performance](performance.md). `limit` and `login`, the first two items of
+[todo.md](todo.md), build on what follows.
 
 ## 1. What v0.7.0 settled
 
@@ -44,7 +45,7 @@ settings file can fill and to hardening, documented there too. `limit` and
   `Token`) and its `scram.js`; identity `internal/api/api.go` (`login`); vif
   `internal/network/account.go` (`SignIn`).
 
-## 3. `limit` (v0.9.0)
+## 3. `limit` (v0.10.0)
 
 logwisp's table moved, with a wait, a key for a name and a table size.
 
@@ -84,7 +85,7 @@ func (t *Table) Release(k Key)
 - Nothing is budgeted by the name a login guesses: anyone could lock a name
   out. A name's key is for what a login has proved, an account's joins.
 
-## 4. `login` (v0.10.0)
+## 4. `login` (v0.11.0)
 
 The server's two steps under that limit, whatever carries them.
 
@@ -192,5 +193,5 @@ For `limit` and `login`, each threat with what meets it:
 2. logwisp: may `/auth`'s hello become `client_first` when `login` lands?
    It gives one wire and one client, and breaks older dialers and copies of
    `scram.js`.
-3. chess: `limit.Addr` as its limiter's key when v0.9.0 lands?
+3. chess: `limit.Addr` as its limiter's key when v0.10.0 lands?
 4. llmgate: bound its limiter's map itself, or take `limit`?

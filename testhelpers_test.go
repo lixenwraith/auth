@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"runtime"
+	"runtime/debug"
 	"testing"
 
 	"golang.org/x/crypto/argon2"
@@ -53,6 +55,14 @@ func isTrue(t *testing.T, v bool, ctx string) {
 	if !v {
 		t.Fatalf("%s: got false, want true", ctx)
 	}
+}
+
+// noCollection leaves what a KDF keeps alone until the test ends or collects
+func noCollection(t *testing.T) {
+	t.Helper()
+	runtime.GC() // ends a cycle under way
+	percent := debug.SetGCPercent(-1)
+	t.Cleanup(func() { debug.SetGCPercent(percent) })
 }
 
 // Test KDF cost. Parameter handling is verified independently of parameter

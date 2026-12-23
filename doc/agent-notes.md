@@ -26,3 +26,9 @@ What earlier agents learned that neither the rules nor the documents state.
 - A guard's removal is tried on a copy of the module, never in the checkout.
   One whose removal passes the suite is an untested guard, or a redundant one
   to delete.
+- `internal/argon2` is where Argon2id runs; the tests import `x/crypto`'s to
+  check it. A record's or a credential's bytes depend on every line of it:
+  `FuzzIDKey` for a minute is the gate of a change there, and `-tags purego`
+  runs the Go kernel alone.
+- A `KDF` holds its memory weakly, so a test that looks at `kept` calls
+  `noCollection` first, or a collection between two lines takes it.

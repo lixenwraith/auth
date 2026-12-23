@@ -7,8 +7,10 @@ import (
 	"encoding/base64"
 	"fmt"
 	"strings"
+	"sync"
+	"weak"
 
-	"golang.org/x/crypto/argon2"
+	"github.com/lixenwraith/auth/internal/argon2"
 )
 
 // Default Argon2id parameters
@@ -132,8 +134,36 @@ func WithCost(c Cost) Option {
 	}
 }
 
+// KDF is memory for Argon2id, which its owner keeps between derivations: 64 MiB
+// at the default cost, or as much garbage a password without one. It runs one
+// derivation at a time and the next caller waits, so a server holds as many as
+// it runs at once. Each leaves the memory wiped, and a collection takes it back
+// from an idle KDF. The zero value is ready; a KDF is not copied.
+type KDF struct {
+	mu   sync.Mutex
+	kept weak.Pointer[[]argon2.Block] // all zero between derivations
+}
+
+// derive runs a cost its caller has checked
+func (k *KDF) derive(password string, salt []byte, c Cost, keyLen uint32) []byte {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	blocks := k.kept.Value()
+	if n := argon2.Blocks(c.Memory, c.Threads); blocks == nil || len(*blocks) < n {
+		blocks = new(make([]argon2.Block, n))
+	}
+	key := argon2.IDKey(*blocks, password, salt, c.Time, c.Memory, c.Threads, keyLen)
+	k.kept = weak.Make(blocks)
+	return key
+}
+
 // HashPassword is the Argon2id PHC record of a new password
 func HashPassword(password string, opts ...Option) (string, error) {
+	return new(KDF).HashPassword(password, opts...)
+}
+
+// HashPassword is the function of its name in k's memory, as are k's other methods
+func (k *KDF) HashPassword(password string, opts ...Option) (string, error) {
 	if len(password) < MinPasswordLen {
 		return "", ErrWeakPassword
 	}
@@ -154,7 +184,7 @@ func HashPassword(password string, opts ...Option) (string, error) {
 	salt := make([]byte, params.saltLen)
 	rand.Read(salt)
 
-	hash := argon2.IDKey([]byte(password), salt, params.Time, params.Memory, params.Threads, params.keyLen)
+	hash := k.derive(password, salt, params.Cost, params.keyLen)
 	defer clear(hash)
 
 	saltB64 := base64.RawStdEncoding.EncodeToString(salt)
@@ -166,7 +196,11 @@ func HashPassword(password string, opts ...Option) (string, error) {
 // VerifyPassword checks a password against a PHC record. It sets no minimum
 // length, so a record made before MinPasswordLen still verifies.
 func VerifyPassword(password, phcHash string) error {
-	r, err := verifyPHC(password, phcHash)
+	return new(KDF).VerifyPassword(password, phcHash)
+}
+
+func (k *KDF) VerifyPassword(password, phcHash string) error {
+	r, err := k.verifyPHC(password, phcHash)
 	if r != nil {
 		clear(r.derived)
 	}
@@ -176,10 +210,14 @@ func VerifyPassword(password, phcHash string) error {
 // MigrateFromPHC verifies the password and makes the SCRAM credential of the
 // record's own salt and cost, reusing its digest where that is 32 bytes
 func MigrateFromPHC(username, password, phcHash string) (*Credential, error) {
+	return new(KDF).MigrateFromPHC(username, password, phcHash)
+}
+
+func (k *KDF) MigrateFromPHC(username, password, phcHash string) (*Credential, error) {
 	if err := ValidateUsername(username); err != nil {
 		return nil, err
 	}
-	r, err := verifyPHC(password, phcHash)
+	r, err := k.verifyPHC(password, phcHash)
 	if err != nil {
 		return nil, err
 	}
@@ -191,7 +229,7 @@ func MigrateFromPHC(username, password, phcHash string) (*Credential, error) {
 		return credentialFromSaltedPassword(username, r.derived, r.salt, r.time, r.memory, r.threads), nil
 	}
 	// Non-standard digest length: derive at the required key length.
-	return DeriveCredential(username, password, r.salt, r.time, r.memory, r.threads)
+	return k.DeriveCredential(username, password, r.salt, r.time, r.memory, r.threads)
 }
 
 // key derivation split from the KDF so callers holding a salted
@@ -313,7 +351,7 @@ func parsePHC(phcHash string) (*phcResult, error) {
 
 // verifyPHC validates format, bounds the password, runs the KDF once, and
 // constant-time compares against the encoded digest.
-func verifyPHC(password, phcHash string) (*phcResult, error) {
+func (k *KDF) verifyPHC(password, phcHash string) (*phcResult, error) {
 	if len(password) > MaxPasswordLen {
 		return nil, ErrPasswordTooLong
 	}
@@ -328,7 +366,7 @@ func verifyPHC(password, phcHash string) (*phcResult, error) {
 		return nil, err
 	}
 
-	r.derived = argon2.IDKey([]byte(password), r.salt, r.time, r.memory, r.threads, uint32(len(r.expectedHash)))
+	r.derived = k.derive(password, r.salt, r.cost(), uint32(len(r.expectedHash)))
 	if subtle.ConstantTimeCompare(r.derived, r.expectedHash) != 1 {
 		clear(r.derived)
 		return nil, ErrInvalidCredentials

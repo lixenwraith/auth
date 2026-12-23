@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -351,37 +352,87 @@ func TestMigrateFromPHCShortSalt(t *testing.T) {
 	}
 }
 
-func TestConcurrentPasswordOperations(t *testing.T) {
+// One KDF called from many goroutines runs them in turn: each gets the answer
+// for its own password, and no record is made of another's memory
+func TestAKDFIsSafeAcrossGoroutines(t *testing.T) {
 	const pw = "testPassword123"
-	hash, err := HashPassword(pw, cheapArgon...)
+	var k KDF
+	hash, err := k.HashPassword(pw, cheapArgon...)
 	noErr(t, err, "HashPassword")
 
 	const n = 16
 	errs := make(chan error, 2*n)
 	var wg sync.WaitGroup
 	for i := range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := VerifyPassword(pw, hash); err != nil {
+		wg.Go(func() {
+			if err := k.VerifyPassword(pw, hash); err != nil {
 				errs <- err
 			}
 			local := fmt.Sprintf("password-%04d", i)
-			h, err := HashPassword(local, cheapArgon...)
+			h, err := k.HashPassword(local, cheapArgon...)
+			if err == nil {
+				err = VerifyPassword(local, h)
+			}
 			if err != nil {
 				errs <- err
-				return
 			}
-			if err := VerifyPassword(local, h); err != nil {
-				errs <- err
-			}
-		}()
+		})
 	}
 	wg.Wait()
 	close(errs)
 	for err := range errs {
 		t.Errorf("concurrent operation: %v", err)
 	}
+}
+
+// A KDF's methods give what the functions of their names do: what one makes
+// the other verifies, and both make one credential of one salt
+func TestAKDFGivesWhatTheFunctionsDo(t *testing.T) {
+	const pw = "testPassword123"
+	var k KDF
+	record, err := k.HashPassword(pw, cheapArgon...)
+	noErr(t, err, "HashPassword")
+	noErr(t, VerifyPassword(pw, record), "a KDF's record")
+	errIs(t, k.VerifyPassword(pw+"x", record), ErrInvalidCredentials, "wrong password")
+
+	made, err := k.NewCredential("u", pw, cheapArgon...)
+	noErr(t, err, "NewCredential")
+	want, err := DeriveCredential("u", pw, made.Salt, testArgonTime, testArgonMemory, testArgonThreads)
+	noErr(t, err, "the function")
+	derived, err := k.DeriveCredential("u", pw, made.Salt, testArgonTime, testArgonMemory, testArgonThreads)
+	noErr(t, err, "DeriveCredential")
+	migrated, err := k.MigrateFromPHC("u", pw, phcFor(pw, made.Salt, DefaultArgonKeyLen))
+	noErr(t, err, "MigrateFromPHC")
+	for name, cred := range map[string]*Credential{"new": made, "derived": derived, "migrated": migrated} {
+		isTrue(t, reflect.DeepEqual(cred, want), "the "+name+" credential is the function's")
+	}
+}
+
+// A KDF derives in the memory it kept, grown to the largest cost it has run,
+// leaves nothing of a password in it, and loses it to a collection while idle
+func TestAKDFKeepsItsMemoryUntilACollection(t *testing.T) {
+	noCollection(t)
+	var k KDF
+	derive := func(memory uint32) {
+		_, err := k.HashPassword("testPassword123", WithCost(Cost{Time: 1, Memory: memory, Threads: 1}))
+		noErr(t, err, "HashPassword")
+	}
+	func() {
+		derive(128)
+		kept := k.kept.Value()
+		derive(64)
+		isTrue(t, kept != nil && k.kept.Value() == kept, "a second derivation reuses the memory")
+		derive(256)
+		grown := k.kept.Value()
+		eq(t, len(*grown), 256, "blocks kept after a larger cost")
+		for _, block := range *grown {
+			for _, word := range block {
+				eq(t, word, 0, "what a derivation leaves")
+			}
+		}
+	}()
+	runtime.GC()
+	isTrue(t, k.kept.Value() == nil, "an idle KDF's memory is collected")
 }
 
 func FuzzParsePHC(f *testing.F) {

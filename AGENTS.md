@@ -14,7 +14,8 @@ Small, independent authentication components: Argon2id password hashing and
 Argon2-SCRAM in the root package, and in subpackages opaque tokens (`token`),
 Ed25519 signed statements (`signed`) and the reader of a request's token
 (`bearer`). [doc/design-v0.7.0.md](doc/design-v0.7.0.md) is the working design,
-and [doc/todo.md](doc/todo.md) says what is owed.
+[doc/performance.md](doc/performance.md) says what each path costs, and
+[doc/todo.md](doc/todo.md) what is owed.
 
 ## Scope
 

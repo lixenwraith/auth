@@ -20,8 +20,6 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"golang.org/x/crypto/argon2"
 )
 
 const (
@@ -258,6 +256,10 @@ func checkScramCost(c Cost) error {
 // NewCredential provisions a credential with a fresh random salt and one KDF
 // pass. The same options and password policy as HashPassword apply.
 func NewCredential(username, password string, opts ...Option) (*Credential, error) {
+	return new(KDF).NewCredential(username, password, opts...)
+}
+
+func (k *KDF) NewCredential(username, password string, opts ...Option) (*Credential, error) {
 	if err := ValidateUsername(username); err != nil {
 		return nil, err
 	}
@@ -272,26 +274,31 @@ func NewCredential(username, password string, opts ...Option) (*Credential, erro
 	}
 	salt := make([]byte, DefaultArgonSaltLen)
 	rand.Read(salt)
-	return DeriveCredential(username, password, salt, params.Time, params.Memory, params.Threads)
+	return k.DeriveCredential(username, password, salt, params.Time, params.Memory, params.Threads)
 }
 
 // DeriveCredential runs the KDF over password under the salt and cost given.
 // It sets no minimum length, so a password older than MinPasswordLen derives.
 func DeriveCredential(username, password string, salt []byte, time, memory uint32, threads uint8) (*Credential, error) {
+	return new(KDF).DeriveCredential(username, password, salt, time, memory, threads)
+}
+
+func (k *KDF) DeriveCredential(username, password string, salt []byte, time, memory uint32, threads uint8) (*Credential, error) {
 	if err := ValidateUsername(username); err != nil {
 		return nil, err
 	}
 	if err := validateSalt(salt); err != nil {
 		return nil, err
 	}
-	if err := checkScramCost(Cost{Time: time, Memory: memory, Threads: threads}); err != nil {
+	cost := Cost{Time: time, Memory: memory, Threads: threads}
+	if err := checkScramCost(cost); err != nil {
 		return nil, err
 	}
 	if len(password) > MaxPasswordLen {
 		return nil, ErrPasswordTooLong
 	}
 
-	saltedPassword := argon2.IDKey([]byte(password), salt, time, memory, threads, DefaultArgonKeyLen)
+	saltedPassword := k.derive(password, salt, cost, DefaultArgonKeyLen)
 	defer clear(saltedPassword)
 	return credentialFromSaltedPassword(username, saltedPassword, salt, time, memory, threads), nil
 }
@@ -709,6 +716,7 @@ type ScramClient struct {
 	startTime         time.Time
 	floor, ceiling    Cost // the band a challenge is held to; the floor's lanes are 1
 	ceilingGiven      bool
+	kdf               *KDF
 }
 
 // ScramClientOption configures client policy at construction time.
@@ -741,6 +749,16 @@ func WithMaxArgonThreads(threads uint8) ScramClientOption {
 	}
 }
 
+// WithKDF has the client derive in k's memory: a process of many clients that
+// share one spends one derivation's memory, however many log in at once
+func WithKDF(k *KDF) ScramClientOption {
+	return func(c *ScramClient) {
+		if k != nil {
+			c.kdf = k
+		}
+	}
+}
+
 // NewScramClient creates a client whose floor is the package's production
 // defaults and whose ceiling is twice its floor. Override only for a trusted,
 // explicitly chosen profile.
@@ -750,6 +768,7 @@ func NewScramClient(username, password string, opts ...ScramClientOption) *Scram
 		Password: password,
 		floor:    Cost{Time: DefaultArgonTime, Memory: DefaultArgonMemory, Threads: 1},
 		ceiling:  Cost{Threads: MaxVerifyArgonThreads},
+		kdf:      new(KDF),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -838,7 +857,7 @@ func (c *ScramClient) ProcessServerFirstMessage(msg ServerFirstMessage, opts ...
 			ErrSCRAMParamsTooLarge, cost.Time, cost.Memory, cost.Threads, c.ceiling.Time, c.ceiling.Memory, c.ceiling.Threads)
 	}
 
-	saltedPassword := argon2.IDKey([]byte(c.Password), salt, cost.Time, cost.Memory, cost.Threads, DefaultArgonKeyLen)
+	saltedPassword := c.kdf.derive(c.Password, salt, cost, DefaultArgonKeyLen)
 	defer clear(saltedPassword)
 
 	clientKey := computeHMAC(saltedPassword, []byte("Client Key"))

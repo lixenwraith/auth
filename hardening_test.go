@@ -2,10 +2,12 @@ package auth
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -310,6 +312,40 @@ func TestScramClientBoundsAChallengesLanes(t *testing.T) {
 	noErr(t, challengedAt(t, oneLane, Cost{1, 16, 1}), "one lane at a ceiling of one")
 	_, err := NewScramClient("u", "password123", floor, WithMaxArgonThreads(0)).StartAuthentication()
 	errIs(t, err, ErrSCRAMParamsTooLarge, "a ceiling of no lanes")
+}
+
+// A client derives in the KDF it is given, and nil leaves it its own
+func TestScramClientDerivesInItsKDF(t *testing.T) {
+	noCollection(t)
+	var k KDF
+	c := NewScramClient("u", "password123", WithMinArgonCost(1, 8), WithKDF(&k), WithKDF(nil))
+	noErr(t, challengedAt(t, c, Cost{1, 8, 1}), "a challenge")
+	isTrue(t, k.kept.Value() != nil, "the KDF given has derived")
+}
+
+// A login's derivation is the client's alone: at the default cost, 64 MiB, the
+// server's two steps allocate a few KiB, so logins at once cost it no more
+func TestALoginCostsTheServerNoDerivation(t *testing.T) {
+	s := newTestServer(t)
+	noErr(t, s.AddCredential(&Credential{
+		Username: "u", Salt: make([]byte, DefaultArgonSaltLen),
+		ArgonTime: DefaultArgonTime, ArgonMemory: DefaultArgonMemory, ArgonThreads: DefaultArgonThreads,
+		StoredKey: make([]byte, 32), ServerKey: make([]byte, 32),
+	}), "AddCredential")
+	proof := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	const logins = 100
+	for range logins {
+		challenge, err := s.ProcessClientFirstMessage("u", "nonce")
+		noErr(t, err, "hello")
+		_, err = s.ProcessClientFinalMessage(challenge.FullNonce, proof)
+		errIs(t, err, ErrInvalidCredentials, "proof")
+	}
+	runtime.ReadMemStats(&after)
+	if each := (after.TotalAlloc - before.TotalAlloc) / logins; each > 8<<10 {
+		t.Fatalf("a login allocates %d bytes on the server", each)
+	}
 }
 
 // A hello reads the front of the handshake order and no further: the oldest
