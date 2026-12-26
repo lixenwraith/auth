@@ -81,6 +81,24 @@ rejected by `StartAuthentication`.
 Before v0.8.0 the default ceiling was the package's limits, 16 iterations and
 256 MiB: a client of a server above twice its floor now needs `WithMaxArgonCost`.
 
+### Keys kept between logins
+
+`WithKeyCache(cache)`, of a `NewKeyCache(n)`, has a client log in again to a
+server it proved its password to without deriving: the cache keeps the two keys
+the password derived at that server's salt and cost, as RFC 5802 lets a client,
+for at most `n` servers, the one longest unused giving way.
+
+- The challenge is held to the client's band first, as without a cache, and the
+  server still proves itself: its signature is checked under the kept key.
+- Keys are kept once `VerifyServerFinalMessage` accepted the server, and are
+  tried once: an exchange that took them and did not end so leaves none, and the
+  next derives. Another salt, cost or name is another server to the cache.
+- A cache is one password's and stands for it: kept keys log in where they were
+  kept whatever password a client holds, though at no other salt. Make one a
+  password, give it to no other user's client, and `Clear` it when the password
+  changes or its user leaves. It lives in memory alone, and what it gives up is
+  zeroed.
+
 ### A credential's form
 
 A credential has one form, `Export`'s: the keys `username`, `salt`,

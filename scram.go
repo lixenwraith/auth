@@ -774,6 +774,8 @@ type ScramClient struct {
 	floor, ceiling    Cost // the band a challenge is held to; the floor's lanes are 1
 	ceilingGiven      bool
 	kdf               *KDF
+	keys              *KeyCache
+	held              *derivedKeys // this exchange's, for keys to keep once its server proved
 }
 
 // ScramClientOption configures client policy at construction time.
@@ -815,6 +817,13 @@ func WithKDF(k *KDF) ScramClientOption {
 			c.kdf = k
 		}
 	}
+}
+
+// WithKeyCache has the client prove with the keys k keeps for a challenge's
+// salt and cost, deriving nothing, and has k keep what an exchange derived once
+// its server proved. Kept keys ask no password: k is one password's.
+func WithKeyCache(k *KeyCache) ScramClientOption {
+	return func(c *ScramClient) { c.keys = k }
 }
 
 // NewScramClient creates a client whose floor is the package's production
@@ -915,20 +924,27 @@ func (c *ScramClient) ProcessServerFirstMessage(msg ServerFirstMessage, opts ...
 			ErrSCRAMParamsTooLarge, cost.Time, cost.Memory, cost.Threads, c.ceiling.Time, c.ceiling.Memory, c.ceiling.Threads)
 	}
 
-	saltedPassword := c.kdf.derive(c.Password, salt, cost, DefaultArgonKeyLen)
-	defer clear(saltedPassword)
-
-	clientKey := computeHMAC(saltedPassword, []byte("Client Key"))
-	defer clear(clientKey)
-	serverKey := computeHMAC(saltedPassword, []byte("Server Key"))
-	storedKey := sha256.Sum256(clientKey)
+	keys := c.keys.take(c.handshakeUsername, salt, cost)
+	if keys == nil {
+		saltedPassword := c.kdf.derive(c.Password, salt, cost, DefaultArgonKeyLen)
+		keys = &derivedKeys{username: c.handshakeUsername, salt: salt, cost: cost,
+			clientKey: computeHMAC(saltedPassword, []byte("Client Key")),
+			serverKey: computeHMAC(saltedPassword, []byte("Server Key"))}
+		clear(saltedPassword)
+	}
+	storedKey := sha256.Sum256(keys.clientKey)
 
 	c.authMessage = authMessage(c.handshakeUsername, c.clientNonce, msg, binding)
 	clientSignature := computeHMAC(storedKey[:], c.authMessage)
-	clientProof := make([]byte, len(clientKey))
-	subtle.XORBytes(clientProof, clientKey, clientSignature)
+	clientProof := make([]byte, len(keys.clientKey))
+	subtle.XORBytes(clientProof, keys.clientKey, clientSignature)
 
-	c.serverKey = serverKey
+	// The client key outlives the proof only for a cache to keep
+	if c.serverKey = keys.serverKey; c.keys != nil {
+		c.held = keys
+	} else {
+		clear(keys.clientKey)
+	}
 	if time.Since(c.startTime) > ScramHandshakeTimeout {
 		return ClientFinalRequest{}, ErrSCRAMTimeout
 	}
@@ -964,6 +980,10 @@ func (c *ScramClient) VerifyServerFinalMessage(msg ServerFinalMessage) error {
 	if subtle.ConstantTimeCompare(expectedSig, receivedSig) != 1 {
 		return ErrSCRAMServerAuthFailed
 	}
+	if c.held != nil {
+		c.keys.keep(c.held)
+		c.held, c.serverKey = nil, nil // the cache's from here, not Reset's to clear
+	}
 
 	return nil
 }
@@ -976,7 +996,92 @@ func (c *ScramClient) Reset() {
 	c.authMessage = nil
 	clear(c.serverKey)
 	c.serverKey = nil
+	c.held.clear()
+	c.held = nil
 	c.startTime = time.Time{}
+}
+
+// KeyCache keeps the keys a password derived for each server a client proved it
+// to, so a login there again derives nothing: at most its bound of them, the one
+// longest unused giving way, in memory alone. It is one password's: kept keys log
+// in where they were kept whatever password a client holds. It is safe for
+// concurrent use and is not copied.
+type KeyCache struct {
+	mu   sync.Mutex
+	kept []*derivedKeys // the last used last
+	n    int
+}
+
+// derivedKeys is what one password derived at one server's salt and cost
+type derivedKeys struct {
+	username             string
+	salt                 []byte
+	cost                 Cost
+	clientKey, serverKey []byte
+}
+
+func (d *derivedKeys) clear() {
+	if d != nil {
+		clear(d.clientKey)
+		clear(d.serverKey)
+	}
+}
+
+func (d *derivedKeys) answers(username string, salt []byte, cost Cost) bool {
+	return d.username == username && d.cost == cost && bytes.Equal(d.salt, salt)
+}
+
+// NewKeyCache keeps the keys of at most n servers; it panics without a bound
+func NewKeyCache(n int) *KeyCache {
+	if n < 1 {
+		panic("auth: a key cache needs a bound")
+	}
+	return &KeyCache{n: n}
+}
+
+// Clear forgets every key, zeroed: for a password changed, or a user gone
+func (k *KeyCache) Clear() {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for _, d := range k.kept {
+		d.clear()
+	}
+	k.kept = nil
+}
+
+// take removes and returns the keys kept for a challenge, nil for none. Keys are
+// tried once: only the server's proof has them kept again (keep), so a server
+// whose password changed under one salt costs one failed login.
+func (k *KeyCache) take(username string, salt []byte, cost Cost) *derivedKeys {
+	if k == nil {
+		return nil
+	}
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	for i, d := range k.kept {
+		if d.answers(username, salt, cost) {
+			k.kept = slices.Delete(k.kept, i, i+1)
+			return d
+		}
+	}
+	return nil
+}
+
+// keep takes d as the last used: in place of what it kept for the same
+// challenge, which two clients at one server derive twice, and of the one
+// longest unused where the cache is full.
+func (k *KeyCache) keep(d *derivedKeys) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	drop := slices.IndexFunc(k.kept, func(o *derivedKeys) bool { return o.answers(d.username, d.salt, d.cost) })
+	if drop < 0 && len(k.kept) >= k.n {
+		drop = 0
+	}
+	if drop >= 0 {
+		k.kept[drop].clear()
+		k.kept = slices.Delete(k.kept, drop, drop+1)
+	}
+	k.kept = append(k.kept, d)
 }
 
 // ExchangeOption configures the proof step of one exchange, on either side.

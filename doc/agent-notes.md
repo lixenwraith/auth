@@ -55,3 +55,7 @@ What earlier agents learned that neither the rules nor the documents state.
   The page's own events wait for it either way, as they did in v0.8.0.
 - A benchmark that reads one token over and over trains the branch predictor on
   it: a scan of 340 ns showed as 90. Read many in turn.
+- A `KeyCache` gives its keys up to the exchange that takes them and has them
+  back at the server's proof, so between a challenge and its final it holds
+  none for that server, and a second client there meanwhile derives. A test
+  reads `kept` after an exchange ended, never in the middle of one.
