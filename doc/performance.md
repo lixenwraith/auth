@@ -148,3 +148,23 @@ the longest call, a full table     5.5 ms             1.4 ms
 - **A call pays for the clients it forgets,** so the first after a flood and a quiet
   spell pays for the whole flood: some 15 ms for 65,536, as logwisp's did.
 - Most of a login's rest is five map lookups and three readings of the clock.
+
+## 7. A login again
+
+A client that kept its keys (`KeyCache`, v0.11.0) against one that derives: a
+whole login, the server's steps with it, on four virtual x86 cores of 2.3 GHz.
+Natively at the default cost, medians of three runs of
+`BenchmarkScramLoginAgain`; in Chromium 159's WebAssembly at one lane, all a
+page runs, medians of three logins, and again with its CPU slowed four times.
+
+```
+                           derives     kept keys
+native, four lanes          27 ms         5 µs
+a page, one lane           320 ms       0.3 ms
+a page slowed four times   1.3 s          1 ms
+```
+
+- **What is left is the exchange's HMACs,** 42 allocations and 3.5 KiB: no
+  memory is filled.
+- **A page's events wait for a derivation,** so there kept keys are what a login
+  again does not stop the program for.

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1064,6 +1065,126 @@ func FuzzImportCredential(f *testing.F) {
 			t.Fatalf("accepted a map of %d keys", len(m))
 		}
 	})
+}
+
+// keyedClient is a test client of cache's, deriving on k where it must
+func keyedClient(username, password string, cache *KeyCache, k *KDF) *ScramClient {
+	return NewScramClient(username, password, WithMinArgonCost(testArgonTime, testArgonMemory), WithKeyCache(cache), WithKDF(k))
+}
+
+// A login again at a server the cache's password was proved to derives nothing:
+// a KDF that ran no derivation has no memory left idle
+func TestAClientGivenKeptKeysDerivesNothing(t *testing.T) {
+	s, user, pw, _ := setupScram(t)
+	cache, k := NewKeyCache(2), NewKDF(1)
+	noErr(t, runHandshake(s, keyedClient(user, pw, cache, nil)), "the first login")
+	noErr(t, runHandshake(s, keyedClient(user, pw, cache, k)), "the login again")
+	eq(t, len(k.idle), 0, "derivations of the login again")
+	eq(t, len(cache.kept), 1, "servers whose keys are kept after it")
+}
+
+// Keys are kept by a server's proof alone and tried once: an exchange that
+// derived or took them and did not end in that proof leaves none, zeroed
+func TestKeysAreKeptOnlyByAServersProof(t *testing.T) {
+	s, user, pw, _ := setupScram(t)
+	cache := NewKeyCache(2)
+	unproved := func() {
+		c := keyedClient(user, pw, cache, nil)
+		first, err := c.StartAuthentication()
+		noErr(t, err, "StartAuthentication")
+		challenge, err := s.ProcessClientFirstMessage(first.Username, first.ClientNonce)
+		noErr(t, err, "ProcessClientFirstMessage")
+		_, err = c.ProcessServerFirstMessage(challenge)
+		noErr(t, err, "ProcessServerFirstMessage")
+		final := ServerFinalMessage{ServerSignature: base64.StdEncoding.EncodeToString(make([]byte, sha256.Size))}
+		errIs(t, c.VerifyServerFinalMessage(final), ErrSCRAMServerAuthFailed, "a final of another server's")
+	}
+	unproved()
+	eq(t, len(cache.kept), 0, "keys kept of an exchange that derived them")
+	noErr(t, runHandshake(s, keyedClient(user, pw, cache, nil)), "a login")
+	eq(t, len(cache.kept), 1, "keys kept of a login")
+	taken := cache.kept[0]
+	unproved()
+	eq(t, len(cache.kept), 0, "keys kept of an exchange that took them")
+	eqBytes(t, append(taken.clientKey, taken.serverKey...), make([]byte, 2*sha256.Size), "the keys it took")
+}
+
+// Kept keys answer the name, the salt and the cost they were derived at, each
+// lane counted, and no other challenge
+func TestKeptKeysAnswerTheirOwnChallengeAlone(t *testing.T) {
+	salt, cost := []byte("0123456789abcdef"), Cost{Time: 2, Memory: 64, Threads: 2}
+	cache := NewKeyCache(1)
+	cache.keep(&derivedKeys{username: "u", salt: salt, cost: cost})
+	for _, other := range []struct {
+		name, user string
+		salt       []byte
+		cost       Cost
+	}{
+		{"another name", "v", salt, cost},
+		{"another salt", "u", []byte("0123456789abcdeg"), cost},
+		{"fewer passes", "u", salt, Cost{Time: 1, Memory: 64, Threads: 2}},
+		{"less memory", "u", salt, Cost{Time: 2, Memory: 32, Threads: 2}},
+		{"fewer lanes", "u", salt, Cost{Time: 2, Memory: 64, Threads: 1}},
+	} {
+		isTrue(t, cache.take(other.user, other.salt, other.cost) == nil, other.name)
+	}
+	isTrue(t, cache.take("u", salt, cost) != nil, "their own challenge")
+}
+
+// A full cache gives up the keys longest unused, and keys for a challenge it
+// holds take that challenge's place: what it gives up is zeroed, as by Clear
+func TestAKeyCacheKeepsItsBoundOfServers(t *testing.T) {
+	keys := func(salt byte) *derivedKeys {
+		return &derivedKeys{username: "u", salt: []byte{salt}, clientKey: []byte{1}, serverKey: []byte{1}}
+	}
+	zeroed := func(d *derivedKeys) bool { return d.clientKey[0] == 0 && d.serverKey[0] == 0 }
+	cache := NewKeyCache(2)
+	a, b, c, again := keys(1), keys(2), keys(3), keys(3)
+	cache.keep(a)
+	cache.keep(b)
+	cache.keep(cache.take("u", a.salt, a.cost)) // used, so b is the longest unused
+	cache.keep(c)
+	isTrue(t, slices.Equal(cache.kept, []*derivedKeys{a, c}) && zeroed(b), "the longest unused gave way")
+	cache.keep(again)
+	isTrue(t, slices.Equal(cache.kept, []*derivedKeys{a, again}) && zeroed(c), "keys took their challenge's place")
+	cache.Clear()
+	isTrue(t, len(cache.kept) == 0 && zeroed(a) && zeroed(again), "a cleared cache holds no key")
+}
+
+// A cache without a bound asked for is a mistake in the program, refused where
+// it is made
+func TestAKeyCacheNeedsABound(t *testing.T) {
+	defer func() { isTrue(t, recover() != nil, "NewKeyCache(0) panics") }()
+	NewKeyCache(0)
+}
+
+// BenchmarkScramLoginAgain is a client's whole login at the default cost, the
+// server's steps with it: deriving, and with the keys a cache kept
+func BenchmarkScramLoginAgain(b *testing.B) {
+	const user, pw = "bench", "SecurePassword123"
+	cred, err := NewCredential(user, pw)
+	if err != nil {
+		b.Fatal(err)
+	}
+	s := NewScramServer()
+	defer s.Stop()
+	if err := s.AddCredential(cred); err != nil {
+		b.Fatal(err)
+	}
+	for name, cache := range map[string]*KeyCache{"derived": nil, "kept": NewKeyCache(1)} {
+		b.Run(name, func(b *testing.B) {
+			login := func() {
+				if err := runHandshake(s, NewScramClient(user, pw, WithKeyCache(cache))); err != nil {
+					b.Fatal(err)
+				}
+			}
+			login()
+			b.ReportAllocs()
+			for b.Loop() {
+				login()
+			}
+		})
+	}
 }
 
 func BenchmarkScramHandshake(b *testing.B) {

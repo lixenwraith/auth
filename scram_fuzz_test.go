@@ -44,13 +44,14 @@ func FuzzScramClientMessages(f *testing.F) {
 		if checkScramCost(Cost{Time: iterations, Memory: memory, Threads: threads}) == nil && (memory > 64 || iterations > 2 || threads > 2) {
 			return
 		}
-		c := NewScramClient("u", "password123", WithMinArgonCost(1, 8), WithMaxArgonCost(2, 64))
+		cache := NewKeyCache(1)
+		c := NewScramClient("u", "password123", WithMinArgonCost(1, 8), WithMaxArgonCost(2, 64), WithKeyCache(cache))
 		first, err := c.StartAuthentication()
 		noErr(t, err, "start")
 		msg := ServerFirstMessage{FullNonce: first.ClientNonce + suffix, Salt: salt, ArgonTime: iterations, ArgonMemory: memory, ArgonThreads: threads}
 		proof, err := c.ProcessServerFirstMessage(msg)
 		if err != nil {
-			if proof.FullNonce != "" || proof.ClientProof != "" || c.serverKey != nil {
+			if proof.FullNonce != "" || proof.ClientProof != "" || c.serverKey != nil || c.held != nil {
 				t.Fatal("state/values survived error")
 			}
 			return
@@ -60,8 +61,8 @@ func FuzzScramClientMessages(f *testing.F) {
 		}
 		_ = c.VerifyServerFinalMessage(ServerFinalMessage{ServerSignature: signature})
 		errIs(t, c.VerifyServerFinalMessage(ServerFinalMessage{ServerSignature: signature}), ErrSCRAMInvalidState, "final consumed")
-		if c.serverKey != nil {
-			t.Fatal("server key survived final")
+		if c.serverKey != nil || c.held != nil || len(cache.kept) != 0 {
+			t.Fatal("keys survived a final no server signed")
 		}
 	})
 }
